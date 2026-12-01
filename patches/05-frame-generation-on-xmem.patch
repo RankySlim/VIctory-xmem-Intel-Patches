@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RankySlim <167657899+RankySlim@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 09:21:29 +0000
+Subject: [PATCH] framegen: build without the A/B switch (not in this tree);
+ resident() takes the object alone
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/framegen.rs | 14 ++------------
+ 1 file changed, 2 insertions(+), 12 deletions(-)
+
+diff --git a/crates/victory-gpu/src/framegen.rs b/crates/victory-gpu/src/framegen.rs
+index 3e06571b..7eea66b3 100644
+--- a/crates/victory-gpu/src/framegen.rs
++++ b/crates/victory-gpu/src/framegen.rs
+@@ -219,11 +219,8 @@ impl PacingTuning {
+ }
+ 
+ /// Whether the proxy's threads wait on fence events instead of spinning
+-/// (`VICTORY_FG_FENCE_WAIT=1`; off by default until measured; A/B-able).
++/// (`VICTORY_FG_FENCE_WAIT=1`; off by default until measured).
+ fn fence_waits() -> bool {
+-    if let Some(on) = crate::ab::pick("VICTORY_FG_FENCE_WAIT") {
+-        return on;
+-    }
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| std::env::var_os("VICTORY_FG_FENCE_WAIT").is_some_and(|v| v == "1"))
+ }
+@@ -986,13 +983,6 @@ impl Presentation {
+                 "FidelityFX frame generation: presents since the last report"
+             );
+         }
+-        // `VICTORY_AB=<s>,VICTORY_FIDELITYFX_FRAMEGEN`: generation off in
+-        // the A phases (the proxy still presents), for its cost in one run.
+-        if crate::ab::pick("VICTORY_FIDELITYFX_FRAMEGEN") == Some(false) {
+-            let _ = take_inputs();
+-            self.disable(chain);
+-            return false;
+-        }
+         if ml_enabled() {
+             camera::clear();
+         }
+@@ -1197,7 +1187,7 @@ fn hudless_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resour
+             &mut texture,
+         )
+     }
+-    .and_then(|()| texture.as_ref().map_or(Ok(()), |t| crate::host::resident(device, t)));
++    .and_then(|()| texture.as_ref().map_or(Ok(()), |t| crate::host::resident(t)));
+     match made {
+         Ok(()) => texture,
+         Err(e) => {
+-- 
+2.56.1
+

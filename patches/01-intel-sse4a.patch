@@ -1,0 +1,632 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RankySlim <167657899+RankySlim@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 09:20:06 +0000
+Subject: [PATCH] console_insn: SSE4a extrq/insertq with immediates become
+ stubs at their first fault
+
+Ported from RankySlim/VIctory-Intel-RDNA4-Patches 01-intel-sse4a.patch
+(three-way merge; xmem keeps clzero patching always on, so only the
+VICTORY_PATCH_SSE4A switch is added).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-loader/src/console_insn.rs     | 365 +++++++++++++++++-
+ .../victory-loader/src/console_insn_stub.rs   | 135 +++++++
+ 2 files changed, 489 insertions(+), 11 deletions(-)
+ create mode 100644 crates/victory-loader/src/console_insn_stub.rs
+
+diff --git a/crates/victory-loader/src/console_insn.rs b/crates/victory-loader/src/console_insn.rs
+index 913aa418..ef694391 100644
+--- a/crates/victory-loader/src/console_insn.rs
++++ b/crates/victory-loader/src/console_insn.rs
+@@ -7,6 +7,8 @@
+ 
+ #[path = "console_insn_decode.rs"]
+ mod decode;
++#[path = "console_insn_stub.rs"]
++mod stub;
+ 
+ use decode::ConsoleOnly;
+ use std::cell::Cell;
+@@ -42,6 +44,15 @@ fn wait_patch(what: ConsoleOnly) -> Option<[u8; 3]> {
+     }
+ }
+ 
++/// Whether an `extrq` or `insertq` with immediates is replaced the first time it faults by a
++/// jump to code that does the same without SSE4a ([`stub::sse4a_stub`]). Run ab-1651
++/// (i7-13700KF): 3,440 exceptions a second at one `extrq` of the title's, each a trip into
++/// Windows and back. On by default; `VICTORY_PATCH_SSE4A=0` emulates each time, as before.
++fn patches_sse4a() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_SSE4A").is_none_or(|v| v != "0"))
++}
++
+ /// `jmp rel32` at `at` to `to`, if it reaches.
+ pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
+     let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
+@@ -119,6 +130,10 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
+         return false;
+     };
+     let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
++    if was_replaced(at) {
++        // (Another thread's fault at the same place replaced it meanwhile.)
++        return true;
++    }
+     if stubs.is_none() {
+         *stubs = near(at).map(|place| (place, 0));
+     }
+@@ -140,6 +155,48 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
+     }
+ }
+ 
++/// Replaces the SSE4a instruction at `at`, `len` bytes whose first five are `code`, by a jump
++/// to a [`stub::sse4a_stub`] for `op`: whether it did.
++///
++/// No thread is ever inside the instruction (it faults at its first byte), so the jump's five
++/// bytes may take the place of its first five and its last ones are never run.
++///
++/// # Safety
++/// `at` is in the title's code, which stays mapped.
++unsafe fn patch_sse4a(at: usize, code: &[u8], len: usize, op: stub::Sse4a) -> bool {
++    let &[a, b, c, d, e, ..] = code else {
++        return false;
++    };
++    if len < 5 || (at & 15) + 5 > 16 {
++        return false;
++    }
++    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
++    if was_replaced(at) {
++        // (Another thread's fault at the same place replaced it meanwhile.)
++        return true;
++    }
++    if stubs.is_none() {
++        *stubs = near(at).map(|place| (place, 0));
++    }
++    let Some((place, used)) = stubs.as_mut() else {
++        return false;
++    };
++    let at_stub = *place + *used;
++    let (Some(body), Some(jump)) = (stub::sse4a_stub(at + len, at_stub, op), jump(at, at_stub))
++    else {
++        return false;
++    };
++    if *used + body.len() > STUBS_LEN {
++        return false;
++    }
++    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
++    unsafe {
++        std::ptr::copy_nonoverlapping(body.as_ptr(), at_stub as *mut u8, body.len());
++        *used += body.len().next_multiple_of(16);
++        patch(at, [a, b, c, d, e], jump)
++    }
++}
++
+ /// The aligned 16 bytes `word` around address `at` with the bytes at `at` replaced; `None`
+ /// where they do not all lie in those 16. (16 and not 8: the title's busiest one lies over the
+ /// end of its 8 and took 28,000 exceptions a second, run cpu-6.)
+@@ -153,6 +210,100 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
+     Some(u128::from_le_bytes(bytes))
+ }
+ 
++/// The places whose instruction was replaced. A thread can fault on the old instruction while
++/// another replaces it: by the time its handler reads the bytes they are the replacement, which
++/// is no instruction of ours, and the exception went on unhandled (the title stopped at the
++/// first `extrq` replaced, run play-patched-1736, at a place several threads run). Such a fault
++/// is run again instead: the return from the exception serializes, so the thread then sees the
++/// new bytes. So is one whose bytes were read while the store was under way: they are read one
++/// at a time, and an `extrq` read as its old prefix and opcode with the jump's high offset byte
++/// (0) as its length took all 64 bits (wrong results, test `sse4a_replaced_while_threads_run_it`).
++/// A place is noted before its store, so one not noted after the bytes were read was read whole.
++///
++/// A place is kept with the bytes put there and whether the store is done, so that one whose
++/// bytes are no longer those (its code unmapped and other code there) is let go and its faults
++/// handled as any others, not run again for ever.
++static REPLACED: std::sync::Mutex<Vec<Replaced>> = std::sync::Mutex::new(Vec::new());
++
++struct Replaced {
++    at: usize,
++    new: [u8; 16],
++    len: usize,
++    done: bool,
++}
++
++/// What a fault at a place should do, as far as replacing goes.
++#[derive(Debug, PartialEq, Eq)]
++enum Retry {
++    /// Nothing of ours there: handle it.
++    No,
++    /// Being replaced, or replaced: run it again.
++    Yes,
++}
++
++/// Notes `at` as about to hold `new`: whether this call noted it (false: noted already, by a
++/// store under way or done).
++fn replacing(at: usize, new: &[u8]) -> bool {
++    let mut places = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
++    if places.iter().any(|p| p.at == at) {
++        return false;
++    }
++    let mut bytes = [0; 16];
++    let len = new.len().min(16);
++    bytes[..len].copy_from_slice(&new[..len]);
++    places.push(Replaced {
++        at,
++        new: bytes,
++        len,
++        done: false,
++    });
++    true
++}
++
++/// The store at `at` is over: done, or failed (the note let go).
++fn replaced(at: usize, done: bool) {
++    let mut places = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
++    if done {
++        places
++            .iter_mut()
++            .filter(|p| p.at == at)
++            .for_each(|p| p.done = true);
++    } else {
++        places.retain(|p| p.at != at);
++    }
++}
++
++fn was_replaced(at: usize) -> bool {
++    REPLACED
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .iter()
++        .any(|p| p.at == at)
++}
++
++/// For a fault at `at`, asked after its bytes were read: run again while a store there is under
++/// way, or when it is done and the bytes are ours; a done place whose bytes are not ours any
++/// more is let go.
++fn retry(at: usize) -> Retry {
++    let mut places = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(i) = places.iter().position(|p| p.at == at) else {
++        return Retry::No;
++    };
++    let p = &places[i];
++    if !p.done {
++        return Retry::Yes;
++    }
++    // SAFETY: the place's bytes were written by us and its code stays mapped while it is ours;
++    // `readable` is asked first for one that may have gone.
++    if readable(at, p.len)
++        && unsafe { std::slice::from_raw_parts(at as *const u8, p.len) } == &p.new[..p.len]
++    {
++        return Retry::Yes;
++    }
++    places.swap_remove(i);
++    Retry::No
++}
++
+ /// One thread at a time changes code: a second one would take the first one's loosened
+ /// protection for the page's own.
+ static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+@@ -181,6 +332,10 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
+         if VirtualProtect(word.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+             return false;
+         }
++        // Before the store, not after: another thread may read the new bytes as soon as they
++        // are there, and the protection and cache calls after it are slow under Wine. (A place
++        // noted whose store then fails still holds the old instruction, which decodes.)
++        let noted = replacing(at, &patch);
+         // What is there (zeros are replaced by zeros).
+         let mut now = std::arch::x86_64::cmpxchg16b(word, 0, 0, SeqCst, SeqCst);
+         let done = loop {
+@@ -203,6 +358,10 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
+         };
+         VirtualProtect(word.cast(), 16, old, &mut old);
+         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
++        if noted {
++            // (Failed: neither the old bytes nor ours; left as it is, its faults not run again.)
++            replaced(at, done);
++        }
+         done
+     }
+ }
+@@ -392,9 +551,13 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+     };
+     // SAFETY: `n` bytes at `rip` are readable.
+     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
+-    let Some((what, len)) = decode::decode(code) else {
+-        return 0;
+-    };
++    let decoded = decode::decode(code);
++    // Replaced, or being replaced, since this thread faulted on it: its bytes may be the new
++    // ones or a mix; run again (see [`REPLACED`]). Asked after the read, not before.
++    if retry(rip) == Retry::Yes {
++        return CONTINUE_EXECUTION;
++    }
++    let Some((what, len)) = decoded else { return 0 };
+     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> =
+         std::sync::Mutex::new(Vec::new());
+     if let Ok(mut seen) = SEEN.lock()
+@@ -419,8 +582,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+             // SAFETY: the instruction's own bytes, made writable for the patch and restored.
+             unsafe {
+                 if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
++                    let noted = replacing(rip, &[0x90; 16][..len.min(16)]);
+                     std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
+                     VirtualProtect(rip as *const _, len, old, &mut old);
++                    if noted {
++                        replaced(rip, true);
++                    }
+                 }
+             }
+         }
+@@ -537,37 +704,59 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+             *regs[r as usize & 15] = cpu;
+         }
+         // the low quadword changes; the high one is zeroed, as a Zen 5 does
+-        ConsoleOnly::Extrq { dst, src, len, idx } => {
++        ConsoleOnly::Extrq {
++            dst,
++            src,
++            len: field,
++            idx,
++        } => {
++            if src.is_none()
++                && patches_sse4a()
++                // SAFETY: the title's code, where the instruction just faulted; the stub
++                // computes what the emulation below does.
++                && unsafe { patch_sse4a(rip, code, len, stub::Sse4a::Extrq { xmm: dst, len: field, idx }) }
++            {
++                #[cfg(feature = "diagnostics")]
++                sites::patched();
++            }
+             // SAFETY: the context's XMM registers (CONTEXT_FLOATING_POINT is captured for exceptions).
+             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
+-            let (len, idx) = match src {
++            let (field, idx) = match src {
+                 Some(s) => {
+                     let c = x[s as usize & 15].Low;
+                     (c as u8, (c >> 8) as u8)
+                 }
+-                None => (len, idx),
++                None => (field, idx),
+             };
+             let d = &mut x[dst as usize & 15];
+-            d.Low = decode::extrq(d.Low, len, idx);
++            d.Low = decode::extrq(d.Low, field, idx);
+             d.High = 0;
+         }
+         ConsoleOnly::Insertq {
+             dst,
+             src,
+             reg,
+-            len,
++            len: field,
+             idx,
+         } => {
++            if !reg
++                && patches_sse4a()
++                // SAFETY: as for `extrq`; a field the stub does not do is left to the emulation.
++                && unsafe { patch_sse4a(rip, code, len, stub::Sse4a::Insertq { dst, src, len: field, idx }) }
++            {
++                #[cfg(feature = "diagnostics")]
++                sites::patched();
++            }
+             // SAFETY: as above.
+             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
+             let s = x[src as usize & 15];
+-            let (len, idx) = if reg {
++            let (field, idx) = if reg {
+                 (s.High as u8, (s.High >> 8) as u8)
+             } else {
+-                (len, idx)
++                (field, idx)
+             };
+             let d = &mut x[dst as usize & 15];
+-            d.Low = decode::insertq(d.Low, s.Low, len, idx);
++            d.Low = decode::insertq(d.Low, s.Low, field, idx);
+             d.High = 0;
+         }
+     }
+@@ -667,6 +856,160 @@ mod tests {
+         }
+     }
+ 
++    /// An `extrq` and an `insertq` are emulated at their first fault and replaced by jumps to
++    /// stubs, which then give what the emulation gave.
++    #[test]
++    fn sse4a_faults_once_then_runs_as_a_stub() {
++        use windows_sys::Win32::System::Memory::{
++            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
++        };
++        if !patches_sse4a() {
++            return;
++        }
++        // SAFETY: memory of our own, written and run inside it.
++        unsafe {
++            let page = VirtualAlloc(
++                std::ptr::null(),
++                4096,
++                MEM_COMMIT | MEM_RESERVE,
++                PAGE_EXECUTE_READWRITE,
++            )
++            .cast::<u8>();
++            assert!(!page.is_null());
++            // fn(rcx) -> rax: movq xmm1, rcx; extrq xmm1, 8, 4 (at 6); movq rax, xmm1; ret
++            let ex = [
++                0x66, 0x48, 0x0f, 0x6e, 0xc9, 0x66, 0x0f, 0x78, 0xc1, 0x08, 0x04, 0x66, 0x48, 0x0f,
++                0x7e, 0xc8, 0xc3,
++            ];
++            std::ptr::copy_nonoverlapping(ex.as_ptr(), page.add(1), ex.len());
++            // fn(rcx, rdx) -> rax: movq xmm2, rcx; movq xmm3, rdx; insertq xmm2, xmm3, 12, 20 (at 74)
++            let ins = [
++                0x66, 0x48, 0x0f, 0x6e, 0xd1, 0x66, 0x48, 0x0f, 0x6e, 0xda, 0xf2, 0x0f, 0x78, 0xd3,
++                0x0c, 0x14, 0x66, 0x48, 0x0f, 0x7e, 0xd0, 0xc3,
++            ];
++            std::ptr::copy_nonoverlapping(ins.as_ptr(), page.add(64), ins.len());
++            let (v, w) = (0xfedc_ba98_7654_3210u64, 0x0123_4567_89ab_cdefu64);
++            let mut context: CONTEXT = std::mem::zeroed();
++            let x = &mut context.Anonymous.FltSave.XmmRegisters;
++            x[1].Low = v;
++            x[1].High = 7;
++            x[2].Low = v;
++            x[3].Low = w;
++            for rip in [page as usize + 6, page as usize + 74] {
++                context.Rip = rip as u64;
++                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
++                assert_eq!(context.Rip, rip as u64 + 6);
++                assert_eq!(*page.add(rip - page as usize), 0xe9, "replaced by a jump");
++            }
++            // A thread that faulted on the old instruction while another replaced it: its
++            // handler finds the jump, and the instruction is run again, not reported.
++            for rip in [page as usize + 6, page as usize + 74] {
++                let mut late: CONTEXT = std::mem::zeroed();
++                late.Rip = rip as u64;
++                assert_eq!(emulate(&mut late), CONTINUE_EXECUTION);
++                assert_eq!(late.Rip, rip as u64, "run again where it faulted");
++            }
++            // A place never replaced that holds no instruction of ours is still not handled.
++            let mut other: CONTEXT = std::mem::zeroed();
++            other.Rip = page as u64 + 1;
++            assert_eq!(emulate(&mut other), 0);
++            let x = &context.Anonymous.FltSave.XmmRegisters;
++            assert_eq!((x[1].Low, x[1].High), (decode::extrq(v, 8, 4), 0));
++            assert_eq!(x[2].Low, decode::insertq(v, w, 12, 20));
++            let ex: extern "system" fn(u64) -> u64 = std::mem::transmute(page.add(1));
++            let ins: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(page.add(64));
++            for (a, b) in [
++                (v, w),
++                (u64::MAX, 0),
++                (0, u64::MAX),
++                (0x8000_0000_0000_0001, 0xffff),
++            ] {
++                assert_eq!(ex(a), decode::extrq(a, 8, 4));
++                assert_eq!(ins(a, b), decode::insertq(a, b, 12, 20));
++            }
++            VirtualFree(page.cast(), 0, MEM_RELEASE);
++        }
++    }
++
++    /// Eight threads run one `extrq` at once through a real vectored handler while it is
++    /// replaced (this CPU must lack SSE4a for the faults to happen): none of them may see an
++    /// unhandled exception or a wrong result (run play-patched-1736 stopped there).
++    #[test]
++    fn sse4a_replaced_while_threads_run_it() {
++        use windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION;
++        use windows_sys::Win32::System::Diagnostics::Debug::{
++            AddVectoredExceptionHandler, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
++        };
++        use windows_sys::Win32::System::Memory::{
++            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
++        };
++        unsafe extern "system" fn handler(ep: *mut EXCEPTION_POINTERS) -> i32 {
++            // SAFETY: the system's pointers for the exception being dispatched.
++            unsafe {
++                if (*(*ep).ExceptionRecord).ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
++                    return 0;
++                }
++                emulate(&mut *(*ep).ContextRecord)
++            }
++        }
++        if !patches_sse4a() {
++            return;
++        }
++        // SAFETY: memory of our own, written once and then only run; the handler is removed.
++        unsafe {
++            // 64 copies of fn(rcx) -> rax: movq xmm1, rcx; extrq xmm1, 24, 8; movq rax, xmm1; ret,
++            // 32 bytes apart (the extrq at 7 into its sixteen), and one more patched first so that
++            // the stubs' memory is there already, as in the game (where the first replacement
++            // was quick and the others' faults raced it).
++            const SITES: usize = 65;
++            let page = VirtualAlloc(
++                std::ptr::null(),
++                SITES * 32,
++                MEM_COMMIT | MEM_RESERVE,
++                PAGE_EXECUTE_READWRITE,
++            )
++            .cast::<u8>();
++            assert!(!page.is_null());
++            let ex = [
++                0x66, 0x48, 0x0f, 0x6e, 0xc9, 0x66, 0x0f, 0x78, 0xc1, 0x18, 0x08, 0x66, 0x48, 0x0f,
++                0x7e, 0xc8, 0xc3,
++            ];
++            for k in 0..SITES {
++                std::ptr::copy_nonoverlapping(ex.as_ptr(), page.add(k * 32 + 2), ex.len());
++            }
++            let site = |k: usize| -> extern "system" fn(u64) -> u64 {
++                std::mem::transmute(page.add(k * 32 + 2))
++            };
++            let h = AddVectoredExceptionHandler(1, Some(handler));
++            assert!(!h.is_null());
++            assert_eq!(
++                site(0)(0x1234_5678_9abc_def0),
++                decode::extrq(0x1234_5678_9abc_def0, 24, 8)
++            );
++            for k in 1..SITES {
++                let start = std::sync::Barrier::new(8);
++                let f = site(k);
++                std::thread::scope(|s| {
++                    for t in 0..8u64 {
++                        let start = &start;
++                        s.spawn(move || {
++                            start.wait();
++                            for i in 0..200u64 {
++                                let v = (t << 56) ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
++                                assert_eq!(f(v), decode::extrq(v, 24, 8));
++                            }
++                        });
++                    }
++                });
++            }
++            RemoveVectoredExceptionHandler(h);
++            for k in 0..SITES {
++                assert_eq!(*page.add(k * 32 + 7), 0xe9, "site {k} replaced by a jump");
++            }
++            VirtualFree(page.cast(), 0, MEM_RELEASE);
++        }
++    }
++
+     /// `clzero` loops run as plain stores: the lines they name are zero and no other byte,
+     /// and the pointer, the scratch register and the flags come out as from the loop.
+     #[test]
+diff --git a/crates/victory-loader/src/console_insn_stub.rs b/crates/victory-loader/src/console_insn_stub.rs
+new file mode 100644
+index 00000000..76bc1adb
+--- /dev/null
++++ b/crates/victory-loader/src/console_insn_stub.rs
+@@ -0,0 +1,135 @@
++//! Code that does what an SSE4a `extrq` or `insertq` with immediates does, for a processor
++//! without SSE4a (Intel's). Each one was an exception and an emulation every time it ran: the
++//! title's busiest, one `extrq`, raised 3,440 a second on an i7-13700KF (run ab-1651, about 140
++//! a frame), against the few dozen of every other place together.
++//!
++//! The low quadword is worked out in general registers, saved on the stack with the flags, and
++//! moved back with `movq`, which zeroes the high quadword as the emulation does (and as a Zen 5
++//! does; the console leaves it undefined). Every other register and the flags come out as they
++//! went in. Free of Windows so that its tests run the code on the build machine.
++
++/// An SSE4a instruction with immediate field length and index (register numbers 0 to 15).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Sse4a {
++    /// `extrq xmm, len, idx`
++    Extrq { xmm: u8, len: u8, idx: u8 },
++    /// `insertq dst, src, len, idx`
++    Insertq { dst: u8, src: u8, len: u8, idx: u8 },
++}
++
++const RAX: u8 = 0;
++const RCX: u8 = 1;
++
++/// `movq r64, xmm` (`movq` from an XMM register to a general one).
++fn movq_from_xmm(gpr: u8, xmm: u8) -> [u8; 5] {
++    [0x66, rex_w(xmm, gpr), 0x0f, 0x7e, modrm(xmm, gpr)]
++}
++
++/// `movq xmm, r64`: the high quadword zeroed.
++fn movq_to_xmm(xmm: u8, gpr: u8) -> [u8; 5] {
++    [0x66, rex_w(xmm, gpr), 0x0f, 0x6e, modrm(xmm, gpr)]
++}
++
++fn rex_w(reg: u8, rm: u8) -> u8 {
++    0x48 | (reg >> 3 & 1) << 2 | (rm >> 3 & 1)
++}
++
++fn modrm(reg: u8, rm: u8) -> u8 {
++    0xc0 | (reg & 7) << 3 | (rm & 7)
++}
++
++/// `rol`/`ror`/`shl`/`shr r64, n` (`op` 0, 1, 4, 5); nothing for a count of 0.
++fn shift(code: &mut Vec<u8>, op: u8, gpr: u8, n: u32) {
++    if n % 64 != 0 {
++        code.extend([0x48, 0xc1, 0xc0 | op << 3 | gpr, n as u8]);
++    }
++}
++const ROL: u8 = 0;
++const ROR: u8 = 1;
++const SHL: u8 = 4;
++const SHR: u8 = 5;
++
++/// `jmp rel32` at `at` to `to`, if it reaches.
++pub fn jmp(at: usize, to: usize) -> Option<[u8; 5]> {
++    let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
++    let [a, b, c, d] = rel.to_le_bytes();
++    Some([0xe9, a, b, c, d])
++}
++
++/// A field length of SSE4a's six bits: 0 is 64.
++fn field_len(len: u8) -> u32 {
++    match len & 63 {
++        0 => 64,
++        n => n as u32,
++    }
++}
++
++/// The code at `stub` for `op`, ending in a jump to `back` (the instruction after the replaced
++/// one). `None` for an `insertq` whose field is all 64 bits or runs past bit 63 (defined
++/// differently, or not at all, by the manuals; left to the emulation), or a jump that does not
++/// reach.
++pub fn sse4a_stub(back: usize, stub: usize, op: Sse4a) -> Option<Vec<u8>> {
++    let mut code = Vec::with_capacity(48);
++    match op {
++        Sse4a::Extrq { xmm, len, idx } => {
++            let (len, idx) = (field_len(len), u32::from(idx & 63));
++            code.extend([0x50, 0x9c]); // push rax; pushfq
++            code.extend(movq_from_xmm(RAX, xmm));
++            // (v >> idx), then the low `len` bits: shifted up to the top and down again
++            shift(&mut code, SHR, RAX, idx);
++            if len < 64 {
++                shift(&mut code, SHL, RAX, 64 - len);
++                shift(&mut code, SHR, RAX, 64 - len);
++            }
++            code.extend(movq_to_xmm(xmm, RAX));
++            code.extend([0x9d, 0x58]); // popfq; pop rax
++        }
++        Sse4a::Insertq { dst, src, len, idx } => {
++            let (len, idx) = (field_len(len), u32::from(idx & 63));
++            if len >= 64 || idx + len > 64 {
++                return None;
++            }
++            code.extend([0x50, 0x51, 0x9c]); // push rax; push rcx; pushfq
++            code.extend(movq_from_xmm(RAX, dst));
++            code.extend(movq_from_xmm(RCX, src));
++            // the field's bits of dst cleared: turned down to bit 0, shifted out and back
++            shift(&mut code, ROR, RAX, idx);
++            shift(&mut code, SHR, RAX, len);
++            shift(&mut code, SHL, RAX, len);
++            shift(&mut code, ROL, RAX, idx);
++            // src's low `len` bits at bit `idx`
++            shift(&mut code, SHL, RCX, 64 - len);
++            shift(&mut code, SHR, RCX, 64 - len - idx);
++            code.extend([0x48, 0x09, 0xc8]); // or rax, rcx
++            code.extend(movq_to_xmm(dst, RAX));
++            code.extend([0x9d, 0x59, 0x58]); // popfq; pop rcx; pop rax
++        }
++    }
++    let end = stub + code.len();
++    code.extend(jmp(end, back)?);
++    Some(code)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn encodings() {
++        assert_eq!(movq_from_xmm(RAX, 0), [0x66, 0x48, 0x0f, 0x7e, 0xc0]); // movq rax, xmm0
++        assert_eq!(movq_from_xmm(RCX, 9), [0x66, 0x4c, 0x0f, 0x7e, 0xc9]); // movq rcx, xmm9
++        assert_eq!(movq_to_xmm(15, RAX), [0x66, 0x4c, 0x0f, 0x6e, 0xf8]); // movq xmm15, rax
++        let mut c = Vec::new();
++        shift(&mut c, SHR, RAX, 8);
++        shift(&mut c, SHL, RCX, 3);
++        shift(&mut c, ROR, RAX, 0);
++        assert_eq!(c, [0x48, 0xc1, 0xe8, 8, 0x48, 0xc1, 0xe1, 3]);
++    }
++
++    #[test]
++    fn insertq_past_bit_63_is_left_to_the_emulation() {
++        assert!(sse4a_stub(0x1000, 0x2000, Sse4a::Insertq { dst: 0, src: 1, len: 0, idx: 0 }).is_none());
++        assert!(sse4a_stub(0x1000, 0x2000, Sse4a::Insertq { dst: 0, src: 1, len: 40, idx: 30 }).is_none());
++        assert!(sse4a_stub(0x1000, 0x2000, Sse4a::Insertq { dst: 0, src: 1, len: 34, idx: 30 }).is_some());
++    }
++}
+-- 
+2.56.1
+

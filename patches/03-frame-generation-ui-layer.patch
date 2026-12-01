@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anoyarou <anoyarou@tuta.com>
+Date: Sat, 28 Nov 2026 12:13:15 +0000
+Subject: [PATCH] victory-gpu: frame generation keeps the title's UI layer out
+ of interpolation
+
+The rest of Slaktarn700/SlaktarnVI e5b0dc81: HostPipeline::over (a
+premultiplied blend over one RGBA8 target) and, at a full-screen draw of
+such a pipeline, Draw::keep_frame_before_ui (the frame before the UI as
+HUD-less colour) and Draw::ui_layer_to_proxy (the UI layer goes to the
+proxy swap chain and the draw is left out). Before, subtitles and prompts
+were interpolated with the frame and broke up (user, test run).
+VICTORY_FG_UI_LAYER=0 keeps only the HUD-less colour. Untested.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 91614a7e8bfcc65c282283f2f56d60eebea5af36)
+---
+ crates/victory-gpu/src/draw.rs          | 71 +++++++++++++++++++++++++
+ crates/victory-gpu/src/pipeline/host.rs | 16 ++++++
+ 2 files changed, 87 insertions(+)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 3f75ca06..0579f214 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4993,6 +4993,68 @@ impl State {
+         out
+     }
+ 
++    /// Frame generation: at a full-screen draw that lays the UI layer over
++    /// the frame ([`crate::pipeline::host::HostPipeline::over`]), the target
++    /// as it is before it ([`crate::framegen::keep_before_ui`]).
++    #[cfg(feature = "diagnostics")]
++    fn keep_frame_before_ui(&self, list: &HostList) {
++        const COPY_SOURCE: u32 = 0x800;
++        if !crate::framegen::enabled() || self.targets.len() != 1 {
++            return;
++        }
++        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
++        if !p.over {
++            return;
++        }
++        let target = self.targets[0] as This;
++        let (Some(host), Some(texture)) = (crate::host::host(), crate::resource::host_resource(target).cloned()) else {
++            return;
++        };
++        crate::list::ensure_state(list, target, COPY_SOURCE);
++        crate::framegen::keep_before_ui(&host.device, list, &texture);
++    }
++
++    /// Frame generation: the UI layer that draw lays over the frame goes to
++    /// the proxy swap chain instead ([`crate::framegen::keep_ui_layer`]);
++    /// true if the draw is to be left out.
++    #[cfg(feature = "diagnostics")]
++    fn ui_layer_to_proxy(&self, list: &HostList) -> bool {
++        const SHADER_READ: u32 = 0x40 | 0x80;
++        if !crate::framegen::enabled() || self.targets.len() != 1 {
++            return false;
++        }
++        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return false };
++        if !p.over {
++            return false;
++        }
++        let Some(target) = crate::resource::host_resource(self.targets[0] as This) else { return false };
++        // SAFETY: a live resource.
++        let size = unsafe { target.GetDesc() };
++        let size = [size.Width as u32, size.Height];
++        // The layer: the texture of the target's size its pixel stage reads.
++        let mut layer = None;
++        for stage in p.stages.iter().filter(|s| s.shader.stage == "pixel") {
++            for u in &stage.translated().used {
++                let (RootType::Table, Some(Root::Table(table))) = (u.root, self.roots_ref(false).get(usize::from(u.slot))) else {
++                    continue;
++                };
++                let handle = table + u64::from(u.table_offset_dwords) * 4;
++                if let Some(View::Shader(r, _)) = crate::descriptor::view(handle)
++                    && let Some(t) = crate::resource::host_resource(r as This)
++                {
++                    // SAFETY: a live resource.
++                    let d = unsafe { t.GetDesc() };
++                    if [d.Width as u32, d.Height] == size {
++                        layer = Some((r as This, t.clone()));
++                    }
++                }
++            }
++        }
++        let (Some((resource, texture)), Some(host)) = (layer, crate::host::host()) else { return false };
++        crate::list::ensure_state(list, resource, SHADER_READ);
++        crate::framegen::keep_ui_layer(&host.device, list, &texture, size)
++    }
++
+     pub(crate) fn draw(
+         &mut self,
+         list: &HostList,
+@@ -5004,6 +5066,15 @@ impl State {
+         self.window = None;
+         #[cfg(feature = "diagnostics")]
+         self.trace("draw", vertices, first);
++        // Frame generation (SlaktarnVI e5b0dc81): the UI layer goes to the
++        // proxy swap chain, the frame before it is the HUD-less colour.
++        #[cfg(feature = "diagnostics")]
++        if vertices == 3 && instances == 1 {
++            self.keep_frame_before_ui(list);
++            if self.ui_layer_to_proxy(list) {
++                return;
++            }
++        }
+         let ready = self.prepare(list, false);
+         // A pipeline with the rectangle geometry stage draws the title's
+         // vertices as they are; any other gets its rectangles expanded.
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 1e03fda6..92119530 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -516,6 +516,11 @@ impl Stage {
+ pub(crate) struct HostPipeline {
+     /// A compute pipeline (else graphics).
+     pub(crate) compute: bool,
++    /// Lays premultiplied colour over an RGBA8 target (blend ONE,
++    /// INV_SRC_ALPHA, add): a title's UI layer put over its finished frame
++    /// (frame generation's HUD-less colour is the target before it).
++    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
++    pub(crate) over: bool,
+     /// A mesh pipeline (graphics without vertex input).
+     pub(crate) mesh: bool,
+     pub(crate) pso: ID3D12PipelineState,
+@@ -792,6 +797,7 @@ impl HostPipeline {
+             #[cfg(feature = "diagnostics")]
+             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &format!("{shaders:?}"));
+             return Some(HostPipeline {
++                over: false,
+                 compute: true,
+                 mesh: false,
+                 pso,
+@@ -855,6 +861,7 @@ impl HostPipeline {
+             #[cfg(feature = "diagnostics")]
+             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
+             return Some(HostPipeline {
++                over: false,
+                 compute: false,
+                 mesh: true,
+                 pso,
+@@ -984,6 +991,15 @@ impl HostPipeline {
+             "host graphics state"
+         );
+         Some(HostPipeline {
++            over: {
++                let b = &g.blend.RenderTarget[0];
++                g.targets.NumRenderTargets == 1
++                    && g.targets.RTFormats[0] == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
++                    && b.BlendEnable.as_bool()
++                    && b.SrcBlend == D3D12_BLEND_ONE
++                    && b.DestBlend == D3D12_BLEND_INV_SRC_ALPHA
++                    && b.BlendOp == D3D12_BLEND_OP_ADD
++            },
+             compute: false,
+             mesh: false,
+             pso,
+-- 
+2.56.1
+

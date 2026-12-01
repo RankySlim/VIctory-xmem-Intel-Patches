@@ -1,0 +1,719 @@
+#!/usr/bin/env bash
+# GTA VI under VIctory (RDNA 4 Linux fork), one launcher for every variant.
+#
+#   victory-gta6                     play: 1440p, FSR 4 Quality, no frame generation
+#   victory-gta6 --fg                FSR frame generation: about 2x the frames shown, uses the game's
+#                                    motion vectors, UI kept apart (some edge flicker while moving)
+#   victory-gta6 --lsfg 2|3|4        Lossless Scaling frame generation (lsfg-vk) instead: 2x/3x/4x,
+#                                    image-only, more smearing; profiles in ~/.config/lsfg-vk/conf.toml
+#   victory-gta6 --fsr balanced      quality | balanced | performance | 0 (off)
+#   victory-gta6 --output 1920x1080  resolution the game renders its output at (gamescope window too)
+#   victory-gta6 --fullscreen        borderless fullscreen gamescope window (Super+F toggles it in game)
+#   victory-gta6 --no-gamescope      run without gamescope
+#   victory-gta6 --no-gamemode       run without gamemoderun
+#   victory-gta6 --warm-shaders      translate every shader ahead (long, once per build), then exit
+#   victory-gta6 --ab                speed test: flips ASYNC_SUBMIT every 15 s (with --fg: FG_FENCE_WAIT),
+#                                    nudges the camera so the idle cam stays off; stand still ~10 min,
+#                                    then run victory-ab-report
+#   victory-gta6 --lod-probe         draw-distance search (menu build): from 90 s, each candidate settings
+#                                    field goes x0.5, x1.5, back, 15 s each (~17 min); stand still
+#                                    outdoors with a long view; screenshot per phase in Logs/<log>-lodprobe/;
+#                                    report (victory-lod-report) printed when the game closes
+#   victory-gta6 --lod-probe-sliders the two 0..1 quality sliders' blended values at max/own live (20 s each, 8 phases):
+#                                    same cues as --lod-probe-load (walk to the spot until the 120-s chime),
+#                                    "complete" sound at ~285 s = quit; compares on/off in one run
+#   victory-gta6 --ab-speed          (menu build) VIctory's live A/B of VICTORY_VIEWS_SHARDED (one lock per
+#                                    reader thread for the descriptor table) and VICTORY_SUBMIT_TIMES (thread
+#                                    timing per submission), 15 s phases; stand still ~10 min, then
+#                                    victory-ab-report
+#   victory-gta6 --lod-probe-globals the 4 float globals title+0x6adb3c4..3d0 (read by job function +0x3261fd0)
+#                                    x0.5 / x1.5 / back live, 15 s each; same cues, "complete" at ~305 s
+#   victory-gta6 --profile           where the CPU time goes (menu build): same cues as --lod-probe-load (walk to
+#                                    the spot until the 120-s chime), VIctory's sampling profiler 125-215 s every
+#                                    10 ms → Logs/<log>-profile.txt, "complete" sound at ~220 s = quit
+#   victory-gta6 --lod-probe-load e4=0.5,28=300   set those fields once the settings load (before the world)
+#                                    presets: none (baseline), half-all (16 floats x0.5), half-a, half-b,
+#                                    max-1c4 / max-bc / max-both (the two 0..1 quality sliders at 1);
+#                                    values set at load; you have until 120 s after launch to walk to your test
+#                                    spot (bell at 110 s = 10 s left, chime at 120 s = hands off), measured
+#                                    120-210 s (screenshots in Logs/<log>-lodprobe/), "complete" sound at 210 s
+#                                    = quit. VICTORY_LOD_MEASURE_AT=<s> moves the start. Compare two runs:
+#                                    victory-lod-report A.log B.log
+#   (one build since the 2026-12-01 tidy: VIctory/runtime, with the in-game menu; --menu / --patched are
+#    accepted and change nothing; --original / --unified-memory / --kernel-watch were removed, their exes
+#    are in ~/GTA VI Backups/2026-12-01/builds)
+#   victory-gta6 --lab               Lab test mode (the server's rule): 3840x2160 output rendered at
+#                                    2560x1440 with FSR 4 Quality, no frame generation of any kind
+#                                    (FSR FG, lsfg-vk forced off), no gamescope upscaling filter,
+#                                    ray tracing off, patched build, borderless fullscreen. Refuses
+#                                    flags that would break the rule; env overrides are ignored.
+#   victory-gta6 --lab --rt          the same with ray tracing on (scored as a separate mode)
+#                                    After a --lab run: a "GTA VI Lab Report <date time>" folder on the
+#                                    Desktop with the upload file, form numbers, screenshots and video
+#   victory-gta6 --frame-test        capture frame times with quieter logging and no screenshots
+#   victory-gta6 --hud               fps counter (MangoHud, drawn into the game's image): fps, frame time
+#                                    graph, CPU/GPU load, VRAM, resolution; also logs every frame and
+#                                    saves Logs/<log name>-frametimes.csv (PresentMon-style,
+#                                    MsBetweenPresents) when the game closes
+#                                    and a screenshot of the game's image (4K in --lab, counter included)
+#                                    every 45 s from 60 s on, to ~/Videos/GTA VI Tests
+#   victory-gta6 --record            record the screen with gpu-screen-recorder (HEVC on the GPU, game
+#                                    audio) from launch until the game closes; saved to
+#                                    ~/Videos/GTA VI Tests/<same name as the log>.mp4
+#   victory-gta6 --record-on DP-3    monitor to record (default DP-2); implies --record
+#   victory-gta6 --fps-limit 30      frame-rate limit: 30 (default), 20 or off. VIctory's own frame clock
+#                                    (VICTORY_FRAME_INTERVAL_MS): the game's frame time, limiter and
+#                                    simulation step all follow it, so frames come out evenly spaced
+#                                    (off = the game's own pacing). Not used by --lab.
+#   victory-gta6 --low-latency both  input latency: off (default), antilag (AMD Anti-Lag through
+#                                    vkd3d-proton: the driver keeps the GPU queue empty), frontedge
+#                                    (RTSS-style front-edge sync: the frame starts just in time for
+#                                    its tick instead of waiting before present) or both. Needs the
+#                                    menu build (--menu); not used by --lab.
+#   victory-gta6 --aniso 16          texture filtering: game, 4, 8 or 16 (default 16): anisotropic
+#                                    filtering forced on the game's trilinear samplers, so textures
+#                                    stay sharp at a distance and at angles. Menu build only; not --lab.
+#   victory-gta6 --xmem              the xmem build (VIctory/runtime-xmem: lobomfz/VIctory-xmem, whose
+#                                    patched RADV maps the game's memory straight into the GPU, + the
+#                                    SSE4a patch, FSR frame generation, the F10 menu, low latency and
+#                                    texture filtering; source ~/VIctory-xmem branch gta6-plus). Own
+#                                    prefix (Data/proton-xmem) and cache (Cache/xmem), same saves and
+#                                    settings. Page moving is off (VICTORY_PAGES=0). Every option above
+#                                    works with it except --lab, --ab and the probes.
+#   victory-gta6 -- <args>           anything after -- goes to `victory run`
+#
+# Any VICTORY_*/VKD3D_* variable already set in the environment wins over these defaults.
+# With --menu, in game: F10 (or View + Menu on the pad) opens the graphics menu: resolution, upscaler,
+# frame generation, FPS limit, low latency, texture filtering, sharpen, brightness, contrast, saturation, vibrance, warmth, gamma, FSR sharpness,
+# stats overlay. Picture settings apply at once; FSR frame generation goes on/off at once when the run
+# started with it; the rest (marked * there) apply at the next start. Kept in Data/data/live-settings.txt,
+# which also gives this launcher its default resolution / upscaler / frame generation (flags win).
+# Logs: Logs/play-*.log in the GTA VI folder (+ .csv memory samples).
+set -euo pipefail
+# The caller's own VICTORY_* (kept for --xmem, which drops the rest of this script's defaults).
+mapfile -t user_victory < <(env | grep '^VICTORY_[A-Z0-9_]*=' || true)
+
+# Resolution, upscaler and frame generation default to the last ones chosen (the start window,
+# the in-game F10 menu or a previous launch), kept in Data/data/live-settings.txt; flags win.
+root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+live_settings="$root/Data/data/live-settings.txt"
+saved() { [[ -f $live_settings ]] && sed -n "s/^$1=\([a-z0-9]*\)\s*$/\1/p" "$live_settings" | tail -1; true; }
+saved_output=$(saved resolution) saved_fsr=$(saved upscaler) saved_fg=$(saved frame_gen) saved_fps=$(saved fps_limit) saved_ll=$(saved low_latency) saved_af=$(saved texture_filtering)
+case $saved_af in game|4|8|16) ;; *) saved_af=16 ;; esac
+case $saved_ll in off|antilag|frontedge|both) ;; *) saved_ll=off ;; esac
+case $saved_fps in off|30|20) ;; *) saved_fps=30 ;; esac
+[[ $saved_output =~ ^[0-9]+x[0-9]+$ ]] || saved_output=2560x1440
+case $saved_fsr in quality|balanced|performance) ;; off) saved_fsr=0 ;; *) saved_fsr=quality ;; esac
+saved_lsfg=0 saved_fgon=0
+case $saved_fg in fsr) saved_fgon=1 ;; lsfg[234]) saved_lsfg=${saved_fg#lsfg} ;; esac
+
+fsr=$saved_fsr fg=$saved_fgon lsfg=$saved_lsfg output=$saved_output fps_limit=$saved_fps low_latency=$saved_ll aniso=$saved_af
+gamescope=1 gamemode=1 warm_shaders=0 ab=0 patched=1 menu=1 fullscreen=0
+set_fg=0 set_fsr=0 set_output=0
+lod_probe=0 lod_load="" lod_sliders=0 lod_globals=0 profile=0 ab_speed=0
+kernel_watch=0 unified_memory=0 audit=0 lab=0 rt=0 xmem=0 conflicts=() hud=0 record=0 record_on=DP-2 frame_test=0
+while (($#)); do
+    case $1 in
+        --lab) lab=1 ;;
+        --hud) hud=1 ;;
+        --frame-test) frame_test=1 hud=1 ;;
+        --record) record=1 ;;
+        --record-on) record_on=${2:?--record-on needs a monitor, e.g. DP-2}; shift; record=1 ;;
+        --rt) rt=1 ;;
+        --ab) ab=1 ;;
+        --lod-probe) lod_probe=1 menu=1 ;;
+        --lod-probe-sliders) lod_probe=1 lod_sliders=1 menu=1 ;;
+        --profile) profile=1 menu=1 ;;
+        --lod-probe-globals) lod_probe=1 lod_sliders=1 lod_globals=1 menu=1 ;;
+        --ab-speed) ab=1 ab_speed=1 menu=1 ;;
+        --lod-probe-load) lod_load=${2:?--lod-probe-load needs <hex offset>=<value>,...}; shift; menu=1 ;;
+        --kernel-watch|--unified-memory|--original)
+            echo "$1: that build was removed in the 2026-12-01 tidy (one build now: VIctory/runtime)." >&2
+            echo "Its exe is in ~/GTA VI Backups/2026-12-01/builds (see README.txt there)." >&2; exit 2 ;;
+        --audit) audit=1 ;;
+        --patched|--menu) ;;   # the one build has both (kept so old commands still work)
+        --fg) fg=1 lsfg=0 set_fg=1 ;;
+        --no-fg) fg=0 lsfg=0 set_fg=1 ;;
+        --lsfg) lsfg=${2:?--lsfg needs 2, 3 or 4}; shift
+                [[ $lsfg =~ ^[234]$ ]] || { echo "--lsfg must be 2, 3 or 4" >&2; exit 2; }
+                fg=0 set_fg=1 ;;
+        --fsr) fsr=${2:?--fsr needs quality, balanced, performance or 0}; shift; set_fsr=1 ;;
+        --output) output=${2:?--output needs WIDTHxHEIGHT}; shift; set_output=1 ;;
+        --fps-limit) fps_limit=${2:?--fps-limit needs off, 30 or 20}; shift
+                [[ $fps_limit =~ ^(off|30|20)$ ]] || { echo "--fps-limit must be off, 30 or 20" >&2; exit 2; } ;;
+        --low-latency) low_latency=${2:?--low-latency needs off, antilag, frontedge or both}; shift
+                [[ $low_latency =~ ^(off|antilag|frontedge|both)$ ]] || { echo "--low-latency must be off, antilag, frontedge or both" >&2; exit 2; } ;;
+        --aniso) aniso=${2:?--aniso needs game, 4, 8 or 16}; shift
+                [[ $aniso =~ ^(game|4|8|16)$ ]] || { echo "--aniso must be game, 4, 8 or 16" >&2; exit 2; } ;;
+        --fullscreen) fullscreen=1 ;;
+        --xmem) xmem=1 ;;
+        --no-gamescope) gamescope=0 ;;
+        --no-gamemode) gamemode=0 ;;
+        --warm-shaders) warm_shaders=1 ;;
+        -h|--help) sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; p; }' "$0"; exit 0 ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+    shift
+done
+if [[ $lab == 1 ]]; then
+    # The Lab's testing rule: 1440p upscaled to 4K (FSR Quality), no frame generation, no extra
+    # upscaling. Anything that would bend it stops here instead of producing a refused report.
+    # (Only flags typed here count: the saved everyday choices are simply not used.)
+    [[ $set_fg == 0 ]] && fg=0 lsfg=0
+    [[ $set_fsr == 0 ]] && fsr=quality
+    [[ $set_output == 0 ]] && output=2560x1440
+    [[ $fg == 1 ]] && conflicts+=(--fg)
+    [[ $lsfg != 0 ]] && conflicts+=(--lsfg)
+    [[ $fsr != quality ]] && conflicts+=("--fsr $fsr")
+    [[ $output != 2560x1440 ]] && conflicts+=("--output $output")
+    [[ $ab == 1 ]] && conflicts+=(--ab)
+    [[ $lod_probe == 1 ]] && conflicts+=(--lod-probe)
+    [[ -n $lod_load ]] && conflicts+=(--lod-probe-load)
+    [[ $kernel_watch == 1 ]] && conflicts+=(--kernel-watch)
+    [[ $warm_shaders == 1 ]] && conflicts+=(--warm-shaders)
+    [[ $gamescope == 0 ]] && conflicts+=("--no-gamescope")
+    if ((${#conflicts[@]})); then
+        echo "--lab follows the Lab's testing rule; these don't fit it: ${conflicts[*]}" >&2; exit 2
+    fi
+    fsr=quality output=3840x2160 fg=0 lsfg=0 fullscreen=1
+elif [[ $rt == 1 ]]; then
+    export VICTORY_BVH_BUILDER=1
+fi
+if [[ $lsfg != 0 && $fg == 1 ]]; then
+    echo "Pick one frame generation: --fg (FSR) or --lsfg (Lossless Scaling), not both." >&2; exit 2
+fi
+if [[ $xmem == 1 ]]; then
+    conflicts=()
+    [[ $lab == 1 ]] && conflicts+=(--lab)
+    [[ $ab == 1 ]] && conflicts+=(--ab)
+    [[ $lod_probe == 1 || -n $lod_load ]] && conflicts+=(--lod-probe)
+    [[ $profile == 1 ]] && conflicts+=(--profile)
+    [[ $kernel_watch == 1 ]] && conflicts+=(--kernel-watch)
+    if ((${#conflicts[@]})); then
+        echo "--xmem doesn't have what these need: ${conflicts[*]}" >&2; exit 2
+    fi
+fi
+if [[ $unified_memory == 1 && $patched == 0 ]]; then
+    echo "--unified-memory uses the patched build and cannot be combined with --original." >&2; exit 2
+fi
+[[ $output =~ ^([0-9]+)x([0-9]+)$ ]] || { echo "--output must look like 2560x1440" >&2; exit 2; }
+out_w=${BASH_REMATCH[1]} out_h=${BASH_REMATCH[2]}
+if [[ $lab == 0 && $warm_shaders == 0 && -d ${live_settings%/*} ]]; then
+    # Remember this launch's choice for the next one, the start window and the F10 menu (which
+    # marks a change made there with * until the game is started again).
+    fg_name=off; [[ $fg == 1 ]] && fg_name=fsr; [[ $lsfg != 0 ]] && fg_name=lsfg$lsfg
+    fsr_name=$fsr; [[ $fsr == 0 ]] && fsr_name=off
+    tmp_settings=$(mktemp "$live_settings.XXXXXX")
+    {
+        printf 'resolution=%s\nupscaler=%s\nframe_gen=%s\nfps_limit=%s\nlow_latency=%s\ntexture_filtering=%s\n' "$output" "$fsr_name" "$fg_name" "$fps_limit" "$low_latency" "$aniso"
+        [[ -f $live_settings ]] && grep -vE '^(resolution|upscaler|frame_gen|frame_generation|fps_limit|low_latency|texture_filtering)=' "$live_settings"
+        true
+    } > "$tmp_settings" && mv "$tmp_settings" "$live_settings"
+fi
+
+# Everything lives in one folder ("GTA VI"); this script is in its Launcher subfolder, so the
+# folder can be moved or copied to another PC as a whole ($root is set at the top).
+here="$root/Launcher"
+source "$here/startup.sh"
+
+repo="$root/VIctory/settings"                        # settings.sh comes from here
+# The one build (2026-12-01 tidy): victory.exe built from victory-rdna4-fg-source with the SSE4a patch,
+# the F10 / View+Menu in-game menu, the descriptor-lock fix and the research probes (diagnostics build).
+# Older builds: ~/GTA VI Backups/2026-12-01/builds.
+runtime="$root/VIctory/runtime"
+data="$root/Data"                                    # Wine prefix + saves
+cache="$root/Cache"
+game="$root/Game/game_scarlett_master.exe"
+logs="$root/Logs"
+if [[ $xmem == 1 ]]; then
+    runtime="$root/VIctory/runtime-xmem"           # see the --xmem help line and runtime-xmem/BUILD.txt
+    cache="$root/Cache/xmem"
+fi
+windows_path() { printf 'Z:%s' "${1//\//\\}"; }
+
+mkdir -p "$logs"
+tag=play
+[[ $warm_shaders == 1 ]] && tag=play-warm
+[[ $lab == 1 ]] && tag=lab
+[[ $lab == 1 && $rt == 1 ]] && tag=lab-rt
+[[ $ab == 1 ]] && tag=ab
+[[ $lod_probe == 1 ]] && tag=lodprobe
+[[ $lod_sliders == 1 ]] && tag=lodsliders
+[[ $lod_globals == 1 ]] && tag=lodglobals
+[[ $profile == 1 ]] && tag=profile
+[[ -n $lod_load ]] && tag=lodload-$( [[ $lod_load =~ ^(none|half-all|half-a|half-b|max-1c4|max-bc|max-both)$ ]] && echo "$lod_load" || echo custom)
+[[ $patched == 0 ]] && tag+=-original
+[[ $menu == 1 ]] && tag+=-menu
+[[ $fg == 1 ]] && tag+=-fg
+[[ $lsfg != 0 ]] && tag+=-lsfg$lsfg
+[[ $kernel_watch == 1 ]] && tag+=-kw
+[[ $audit == 1 ]] && tag+=-audit
+[[ $unified_memory == 1 ]] && tag+=-unified-memory
+[[ $xmem == 1 ]] && tag+=-xmem
+if [[ $record == 1 ]]; then
+    command -v gpu-screen-recorder >/dev/null || { echo "--record needs gpu-screen-recorder (sudo pacman -S gpu-screen-recorder)" >&2; exit 2; }
+    gpu-screen-recorder --list-capture-options 2>/dev/null | grep -q "^$record_on|" || {
+        echo "--record-on: no monitor called $record_on. Monitors:" >&2
+        gpu-screen-recorder --list-capture-options 2>/dev/null | grep '|' >&2; exit 2; }
+fi
+[[ $hud == 1 && $gamescope == 0 ]] && ! command -v mangohud >/dev/null && { echo "--hud needs MangoHud" >&2; exit 2; }
+log="$logs/$tag-$(date +%Y%m%d-%H%M%S).log"
+exec > >(tee "$log") 2>&1
+"$here/victory-rdna4-metrics" "${log%.log}.csv" "$$" "$runtime" &
+
+# --- Proton / Wine -------------------------------------------------------------------------
+export PROTONPATH="$root/Proton/GE-Proton11-14-victory-dmabuf"   # view-tree wineserver + dma-buf patches
+if [[ $kernel_watch == 1 ]]; then
+    # The log says "kernel write watch of view memory on" at the start when its self-test passed
+    # (else it warns and the guards run as before), then a counters line every 5 s.
+    export VICTORY_KERNEL_VIEWS=1
+    [[ $audit == 1 ]] && export VICTORY_WATCH_AUDIT="${VICTORY_WATCH_AUDIT:-20}"
+fi
+export WINEPREFIX="$data/proton" GAMEID=umu-victory-play STORE=none
+export STEAM_COMPAT_INSTALL_PATH="$runtime"
+export WINEDLLOVERRIDES='d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;d3dcompiler_47=n;wintab32=d'
+export WINEDEBUG="${WINEDEBUG:--all,warn+vulkan}"
+export PROTON_PREFER_SDL="${PROTON_PREFER_SDL:-1}" SDL_JOYSTICK_HIDAPI="${SDL_JOYSTICK_HIDAPI:-1}"
+export FSR4_UPGRADE=1 PROTON_FSR4_UPGRADE=1
+
+# --- vkd3d-proton (Resizable BAR is on: descriptor_heap needs it) --------------------------
+export VKD3D_SHADER_CACHE_PATH="$cache/vkd3d" DXVK_STATE_CACHE_PATH="$cache/dxvk"
+export VKD3D_FILTER_DEVICE_NAME='AMD Radeon RX 9070 XT'
+export VKD3D_CONFIG="${VKD3D_CONFIG:-ignore_shared_fence,descriptor_heap}"
+
+# --- VIctory paths ---------------------------------------------------------------------------
+export VICTORY_DATA_DIR="$(windows_path "$data/data")"
+export VICTORY_CACHE_DIR="$(windows_path "$cache/game")"
+export VICTORY_DXC="$(windows_path "$runtime/dxcompiler.dll")"
+export VICTORY_FIDELITYFX_DIR="$(windows_path "$runtime/fidelityfx")"
+if [[ $frame_test == 1 ]]; then
+    export VICTORY_TIMER_LOG=1
+    export VICTORY_LOG="${VICTORY_LOG:-warn,victory_gpu::frame::pace=info}"
+fi
+export VICTORY_LOG="${VICTORY_LOG:-info}" VICTORY_STEP_OVER="${VICTORY_STEP_OVER:-63966f,5149aec}"
+
+# --- Picture -------------------------------------------------------------------------------
+export VICTORY_OUTPUT="${VICTORY_OUTPUT:-$output}"
+export VICTORY_FSR_4K="${VICTORY_FSR_4K:-$fsr}"        # FSR 4.1.2; the CPU sets the frame rate, so Quality is ~free
+export VICTORY_FIDELITYFX_FRAMEGEN="${VICTORY_FIDELITYFX_FRAMEGEN:-$fg}"
+# Frame-rate limit through VIctory's frame clock (crates/victory-gpu/src/frame.rs + victory-loader
+# frame_rate.rs): it ticks at a fixed interval and the game's own frame time, limiter and minimum
+# simulation step are patched to the same rate, so frames are evenly spaced and game time moves
+# in even steps. With frame generation the shown rate is twice this.
+case $fps_limit in
+    30) export VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-33.333}" ;;
+    20) export VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-50}" ;;
+esac
+# Low latency (menu build only; crates/victory-gpu/src/antilag.rs and frame.rs).
+case $low_latency in antilag|both) export VICTORY_ANTI_LAG="${VICTORY_ANTI_LAG:-1}" ;; esac
+case $low_latency in frontedge|both) export VICTORY_FRONT_EDGE="${VICTORY_FRONT_EDGE:-1}" ;; esac
+# Texture filtering (menu build only; crates/victory-gpu/src/sampler.rs forced_aniso).
+[[ $aniso != game ]] && export VICTORY_ANISO="${VICTORY_ANISO:-$aniso}"
+# lsfg-vk is installed as a global Vulkan layer; keep it out unless asked for, so it never stacks
+# on FSR frame generation. --lsfg N picks the "VIctory GTA VI Nx" profile in its conf.toml.
+if [[ $lsfg != 0 ]]; then
+    unset DISABLE_LSFGVK
+    export LSFGVK_PROFILE="VIctory GTA VI ${lsfg}x"
+else
+    export DISABLE_LSFGVK=1
+fi
+export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-0}"  # ray tracing: ~+38 ms a frame
+export VICTORY_KBM_GTA="${VICTORY_KBM_GTA:-1}"
+
+# --- Speed -----------------------------------------------------------------------------------
+# i7-13700KF: FAST_CORES=2 keeps the submit thread and its helpers on the 16 P-core threads.
+export VICTORY_FAST_CORES="${VICTORY_FAST_CORES:-2}"
+# Submit thread gets a P-core with its SMT sibling kept free. A/B 2026-11-29 (36 phases, draw-
+# corrected): -2.0 ± 0.8 ms a frame. ASK_SPREAD (0.0) and SYNC_FINE (+1.3, slower) left off.
+export VICTORY_LANE_CORE="${VICTORY_LANE_CORE:-1}"
+# Submissions prepared on a thread of their own. A/B round 2 (49 settled phases, camera held,
+# draw-corrected): average frame -0.3 ± 0.5 ms (no change), slowest 10 % -3.5 ± 0.8 ms: the gap
+# between median and p90 frames 6.8 -> 3.5 ms, i.e. less stutter. No new warnings or faults.
+export VICTORY_ASYNC_SUBMIT="${VICTORY_ASYNC_SUBMIT:-1}"
+# Default (patched, since 2026-11-29): a build that replaces the title's SSE4a extrq/insertq (Intel lacks them; ~3,400
+# exceptions a second, nearly all at one place) by jumps to equivalent code at their first fault.
+# Built with -C target-feature=+crt-static like the original (without it, it needs libunwind.dll
+# and exits at once). Thread-safe since the second build (468b1bf). --original runs the build
+# without it; VICTORY_PATCH_SSE4A=0 makes the patched one emulate each one again.
+export VICTORY_PIPELINE_WORKERS="${VICTORY_PIPELINE_WORKERS:-8}"
+export VICTORY_PIPELINE_BOOK=1 VICTORY_COMPUTE_WAIT_MS="${VICTORY_COMPUTE_WAIT_MS:-250}"
+export VICTORY_TEXTURE_BUDGET_MB="${VICTORY_TEXTURE_BUDGET_MB-5632}"
+# Port 1 as a dma-buf (+ SECTION + ORDER_BATCH from settings.sh): needs the dmabuf Proton above.
+export VICTORY_PORT_CONSTANTS="${VICTORY_PORT_CONSTANTS:-1}"
+if [[ $xmem == 0 ]]; then                    # the xmem build has switches of its own (below)
+    set -a
+    source "$repo/scripts/linux/settings.sh"
+    set +a
+fi
+# Measured 2026-12-01 17:23 (--ab-speed, 53 phases at the pier): VIEWS_SHARDED -1.1 +- 0.4 ms a frame
+# (median 34.1 -> 33.3 ms = the game's 30 cap, p90 40.0 -> 37.4); SUBMIT_TIMES on +0.6 +- 0.4 ms (only
+# feeds a log line). Menu build (74551d7bcdc7 and later) only; other builds ignore both.
+# VICTORY_VIEWS_SHARDED=0 / VICTORY_SUBMIT_TIMES=1 in the environment restore the old behaviour.
+export VICTORY_VIEWS_SHARDED="${VICTORY_VIEWS_SHARDED:-1}" VICTORY_SUBMIT_TIMES="${VICTORY_SUBMIT_TIMES:-0}"
+
+if [[ $lab == 1 ]]; then
+    # Forced after settings.sh so neither it nor the environment can change the tested setup.
+    export VICTORY_OUTPUT=3840x2160              # the title's 4K mode
+    export VICTORY_FSR_4K=quality                # FSR 4.1.2 Quality: 2/3 scale -> 2560x1440 inside
+    export VICTORY_FIDELITYFX_FRAMEGEN=0 DISABLE_LSFGVK=1
+    unset LSFGVK_PROFILE VICTORY_RENDER_SCALE VICTORY_FFX_SCALE VICTORY_UPSCALER VICTORY_AB VICTORY_KEYS
+    unset VICTORY_KERNEL_VIEWS VICTORY_WATCH_AUDIT VICTORY_FRAME_INTERVAL_MS VICTORY_TITLE_FPS VICTORY_ANTI_LAG VICTORY_FRONT_EDGE VICTORY_ANISO
+    export VICTORY_BVH_BUILDER=$rt               # ray tracing (+~38 ms a frame here)
+fi
+
+# --- xmem build --------------------------------------------------------------------------------
+# Another line of VIctory with switches of its own: most of the ones above (settings.sh, the speed
+# section) mean nothing to it, so only these choices are carried over, then the caller's own.
+if [[ $xmem == 1 ]]; then
+    declare -A xmem_keep=()
+    for v in VICTORY_DATA_DIR VICTORY_CACHE_DIR VICTORY_DXC VICTORY_FIDELITYFX_DIR VICTORY_LOG \
+             VICTORY_OUTPUT VICTORY_FSR_4K VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FRAME_INTERVAL_MS \
+             VICTORY_ANTI_LAG VICTORY_FRONT_EDGE VICTORY_ANISO VICTORY_BVH_BUILDER VICTORY_KEYS \
+             VICTORY_TIMER_LOG; do
+        [[ -v $v ]] && xmem_keep[$v]=${!v}
+    done
+    while read -r v; do unset "$v"; done < <(compgen -e | grep '^VICTORY_' || true)
+    for v in "${!xmem_keep[@]}"; do export "$v=${xmem_keep[$v]}"; done
+    for kv in "${user_victory[@]}"; do export "$kv"; done
+    # Page moving off: with it on, the CPU's reads of game memory moved to VRAM stalled frames for
+    # 200-500 ms (test runs of 2026-12-01: 2-10 fps stretches; off: 20-50 fps, no stalls).
+    export VICTORY_PAGES="${VICTORY_PAGES:-0}"
+    export VICTORY_BVH_IN_PLACE="${VICTORY_BVH_IN_PLACE:-1}"
+    export VICTORY_DXIL="$(windows_path "$runtime/dxil.dll")"
+    export VICTORY_GAME_DIR="$(windows_path "${game%/*}")"
+    export WINEPREFIX="$data/proton-xmem" WINEFSYNC=1 WINEDEBUG="${WINEDEBUG:--all}"
+    export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
+    export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
+    export MESA_SHADER_CACHE_DIR="$cache/mesa" VKD3D_SHADER_CACHE_PATH="$cache/vkd3d"
+    unset VKD3D_CONFIG                           # its vkd3d-proton's defaults (descriptor heap on)
+    mkdir -p "$cache/game" "$cache/mesa" "$cache/vkd3d"
+fi
+
+# Speed test: VIctory's own live A/B (diagnostics build). Every 15 s the switches flip, so both
+# sides are measured in the same scene. Done 2026-11-29: round 1 (LANE_CORE, ASK_SPREAD,
+# ASYNC_SUBMIT, SYNC_FINE), round 2 (ASYNC_SUBMIT alone); LANE_CORE and ASYNC_SUBMIT now on.
+# The default below re-checks ASYNC_SUBMIT; set VICTORY_AB=15,VICTORY_<switch> to test another.
+if [[ $ab == 1 ]]; then
+    if [[ $fg == 1 ]]; then
+        # FSR FG's proxy threads spin while they wait unless FG_FENCE_WAIT=1 (unmeasured upstream);
+        # spinning takes CPU time this CPU-bound setup is short of.
+        export VICTORY_AB="${VICTORY_AB:-15,VICTORY_FG_FENCE_WAIT}"
+    fi
+    if [[ $ab_speed == 1 ]]; then
+        # Profile of 2026-12-01 16:53: the descriptor table's shared lock ~11 % of each recording
+        # thread; GetThreadTimes twice a submission 3.2 % of the submitting thread.
+        export VICTORY_AB=15,VICTORY_VIEWS_SHARDED,VICTORY_SUBMIT_TIMES
+    elif [[ $fg == 1 ]]; then
+        :
+    else
+        export VICTORY_AB="${VICTORY_AB:-15,VICTORY_ASYNC_SUBMIT}"
+    fi
+    # Keep the game's idle camera from orbiting the character (it changes the scene, and so the
+    # frame times): from 60 s on, every 15 s, nudge the camera left (J = right stick left) for
+    # 0.2 s and back right (L) a second later. VIctory's scripted keys work without focus.
+    nudges=()
+    # Alternating J,L / L,J: the same order every time turned the view (see --lod-probe-load).
+    for ((t = 60, k = 0; t <= 7200; t += 15, k++)); do
+        if ((k % 2)); then nudges+=("$t:L" "$((t + 1)):J"); else nudges+=("$t:J" "$((t + 1)):L"); fi
+    done
+    nudge_list=$(IFS=,; printf '%s' "${nudges[*]}")
+    export VICTORY_KEYS="${VICTORY_KEYS:+$VICTORY_KEYS,}$nudge_list"
+fi
+
+# Draw-distance search (victory-loader lod_probe, menu build): live phases, or set at load.
+if [[ $lod_probe == 1 && -n $lod_load ]]; then
+    echo "--lod-probe and --lod-probe-load don't go together" >&2; exit 2
+fi
+if [[ $lod_probe == 1 || -n $lod_load ]]; then
+    export VICTORY_SETTINGS_DUMP=1
+    # The 16 float candidates halved, in two halves for bisecting (lod_probe.rs CANDIDATES).
+    half_a="e4=0.5,e8=0.5,ec=0.5,f0=0.5,f4=0.5,f8=1.0,108=16.0,c0=0.1"
+    half_b="c8=0.5,d4=0.5,d8=0.5,dc=0.125,e0=0.25,10c=0.5,120=8.0,124=0.5"
+    case $lod_load in
+        none) lod_spec="" ;;
+        half-a) lod_spec=$half_a ;;
+        half-b) lod_spec=$half_b ;;
+        half-all) lod_spec="$half_a,$half_b" ;;
+        # The two 0..1 quality sliders (0 on Series X) at their top.
+        max-1c4) lod_spec="1c4=1.0" ;;
+        max-bc) lod_spec="bc=1.0" ;;
+        max-both) lod_spec="1c4=1.0,bc=1.0" ;;
+        *) lod_spec=$lod_load ;;
+    esac
+    if [[ $lod_probe == 1 ]]; then
+        export VICTORY_LOD_PROBE=live
+    elif [[ -n $lod_spec ]]; then
+        export VICTORY_LOD_PROBE="load:$lod_spec"
+    fi
+    # The same camera nudges as --ab (idle cam off), every 15 s: from 60 s for the live probe,
+    # from the measurement start for --lod-probe-load (not while the player walks to the spot).
+    measure_at=${VICTORY_LOD_MEASURE_AT:-120}
+    [[ $measure_at =~ ^[0-9]+$ ]] || { echo "VICTORY_LOD_MEASURE_AT must be whole seconds" >&2; exit 2; }
+    nudge_from=60
+    [[ -n $lod_load || $lod_sliders == 1 ]] && nudge_from=$((measure_at + 5))
+    if [[ $lod_sliders == 1 ]]; then
+        # Phases from about measure_at after launch (the probe's clock starts ~4 s in, when it finds
+        # the settings): settings+0x1c4's blended values at "slider 1" / own / 1 / own, then +0xbc's,
+        # 20 s each. Written directly: the game computes them only when it applies its settings
+        # (16:27 run: toggling the setting itself live left them unchanged).
+        export VICTORY_LOD_PROBE=blend VICTORY_LOD_PROBE_PHASE=20
+        # --lod-probe-globals: the same timing, the title's own float globals instead.
+        [[ $lod_globals == 1 ]] && export VICTORY_LOD_PROBE=globals:6adb3c4,6adb3c8,6adb3cc,6adb3d0 VICTORY_LOD_PROBE_PHASE=15
+        export VICTORY_LOD_PROBE_START=$((measure_at > 4 ? measure_at - 4 : 0))
+    fi
+    launched=$(date +%s)
+    nudges=()
+    # Alternate J,L and L,J: the same order every time drifted the view to the right (~15 degrees
+    # over 90 s in the 15:54 run), which changes what is drawn.
+    for ((t = nudge_from, k = 0; t <= 7200; t += 15, k++)); do
+        if ((k % 2)); then nudges+=("$t:L" "$((t + 1)):J"); else nudges+=("$t:J" "$((t + 1)):L"); fi
+    done
+    nudge_list=$(IFS=,; printf '%s' "${nudges[*]}")
+    export VICTORY_KEYS="${VICTORY_KEYS:+$VICTORY_KEYS,}$nudge_list"
+fi
+
+# --profile: VIctory's sampling profiler (victory-loader profile.rs, diagnostics build) over 90 s at the
+# test spot, with the same 120-s walk-to-the-spot time and camera nudges as --lod-probe-load.
+if [[ $profile == 1 ]]; then
+    measure_at=${VICTORY_LOD_MEASURE_AT:-120}
+    [[ $measure_at =~ ^[0-9]+$ ]] || { echo "VICTORY_LOD_MEASURE_AT must be whole seconds" >&2; exit 2; }
+    profile_file="${log%.log}-profile.txt"
+    export VICTORY_PROFILE="$((measure_at + 5)),$((measure_at + 95)),10,$(windows_path "$profile_file")"
+    nudges=()
+    for ((t = measure_at + 5, k = 0; t <= 7200; t += 15, k++)); do
+        if ((k % 2)); then nudges+=("$t:L" "$((t + 1)):J"); else nudges+=("$t:J" "$((t + 1)):L"); fi
+    done
+    nudge_list=$(IFS=,; printf '%s' "${nudges[*]}")
+    export VICTORY_KEYS="${VICTORY_KEYS:+$VICTORY_KEYS,}$nudge_list"
+fi
+
+cd "$runtime"
+if [[ $lab == 1 ]]; then
+    printf 'LAB TEST MODE: output 3840x2160, render 2560x1440 (FSR 4 Quality), frame generation OFF\n'
+    printf '  (FSR FG off, lsfg-vk disabled), gamescope filter linear (no upscaling), ray tracing %s\n' \
+        "$([[ $rt == 1 ]] && echo ON || echo OFF)"
+    printf '  Check the log for: Selected Series X FSR ... expected_render=[2560, 1440] output=(3840, 2160)\n'
+fi
+printf 'VIctory play launcher: fsr=%s fg=%s lsfg=%s output=%s fps_limit=%s anti_lag=%s front_edge=%s aniso=%s gamescope=%s gamemode=%s\n' \
+    "$VICTORY_FSR_4K" "$VICTORY_FIDELITYFX_FRAMEGEN" "$lsfg" "$VICTORY_OUTPUT" \
+    "${VICTORY_FRAME_INTERVAL_MS:+${VICTORY_FRAME_INTERVAL_MS} ms}" "${VICTORY_ANTI_LAG:-0}" "${VICTORY_FRONT_EDGE:-0}" "${VICTORY_ANISO:-game}" "$gamescope" "$gamemode"
+printf 'victory.exe sha256 %s, settings from %s\n' \
+    "$(sha256sum victory.exe | cut -c1-12)" "$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo n/a)"
+
+victory=("$root/Proton/umu/umu/umu-run" "$(windows_path "$runtime/victory.exe")")
+if [[ $xmem == 1 ]]; then
+    # Straight through Proton's wine (umu would put Proton's own vkd3d-proton back in the prefix);
+    # the patched RADV for the game only, not for gamescope.
+    victory=(env "VK_DRIVER_FILES=$runtime/mesa/share/vulkan/icd.d/radeon_icd.x86_64.json"
+             "RADV_PERFTEST=${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
+             "LD_LIBRARY_PATH=$PROTONPATH/files/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+             "$PROTONPATH/files/bin/wine" "$(windows_path "$runtime/victory.exe")")
+fi
+
+if [[ $warm_shaders == 1 ]]; then
+    [[ $xmem == 1 ]] && exec "${victory[@]}" shaders "$(windows_path "${game%/*}/shaders.rpf")"
+    export VICTORY_HOST_WAVE=64 VICTORY_HOST_RDNA=1 VICTORY_VIEW_LIMIT=2097151
+    exec "${victory[@]}" translate "$(windows_path "${game%/*}/shaders.rpf")" --warm all --jobs 16
+fi
+
+# Build the pipelines earlier runs recorded, so the first minutes don't stutter.
+if [[ -s "$cache/game/pipelines/known-pipelines.bin" ]]; then
+    "${victory[@]}" warm --used --jobs 4 || printf 'Pipeline warm-up failed. Continuing to the game.\n' >&2
+fi
+
+# --lod-probe-load / --lod-probe-sliders: the measurement clock starts here, with the game
+# (after the pipeline warm-up).
+if [[ -n $lod_load || $lod_sliders == 1 || $profile == 1 ]]; then
+    launched=$(date +%s)
+    printf 'lod measure: launched %s, measured %s to %s (epoch s; %s s after launch, 90 s)\n' \
+        "$launched" "$((launched + measure_at))" "$((launched + measure_at + 90))" "$measure_at"
+fi
+command=("${victory[@]}" run "$(windows_path "$game")" --execute --console series-x "$@")
+if [[ $hud == 1 ]]; then
+    # Top-left, readable in a 1440p recording. resolution = the size gamescope gets from the game.
+    export MANGOHUD_CONFIG="${MANGOHUD_CONFIG:-fps,frametime,frame_timing,cpu_stats,gpu_stats,vram,ram,resolution,position=top-left,font_size=26,background_alpha=0.5,fps_sampling_period=500}"
+    # Per-frame log (one row per frame) from the start, turned into a PresentMon-style CSV
+    # (MsBetweenPresents) beside the log when the game closes: see the end of this script.
+    framelog_dir="$logs/mangohud-$(basename "${log%.log}")"
+    mkdir -p "$framelog_dir"
+    export MANGOHUD_CONFIG="$MANGOHUD_CONFIG,output_folder=$framelog_dir,autostart_log=1,log_interval=0"
+    [[ $gamescope == 0 ]] && command=(mangohud "${command[@]}")
+fi
+if [[ $gamescope == 1 ]]; then
+    command=(gamescope --prefer-vk-device 1002:7550 -w "$out_w" -h "$out_h" -W "$out_w" -H "$out_h"
+             -S fit -F fsr)
+    if [[ $lab == 1 ]]; then
+        # The game draws a 3840x2160 surface; gamescope only shows it on this 1440p monitor (scaled
+        # DOWN, linear filter), so it adds no upscaling of its own. Output size = the monitor's.
+        command=(gamescope --prefer-vk-device 1002:7550 -w 3840 -h 2160 -S fit -F linear)
+    fi
+    [[ $fullscreen == 1 ]] && command+=(-f -b)
+    # --hud: MangoHud is loaded into the game itself (MANGOHUD=1 for the game only, not for gamescope,
+    # which is a Vulkan program too), so the fps counter is part of the game's 3840x2160 image and
+    # gamescope's screenshots keep it.
+    hud_env=()
+    [[ $hud == 1 ]] && hud_env=(env MANGOHUD=1)
+    command+=(-- "${hud_env[@]}" "${victory[@]}" run "$(windows_path "$game")" --execute --console series-x "$@")
+fi
+if [[ $gamemode == 1 ]] && command -v gamemoderun >/dev/null; then
+    command=(gamemoderun "${command[@]}")
+fi
+if [[ $record != 1 && $hud != 1 && $lab != 1 && $lod_probe == 0 && -z $lod_load && $profile == 0 ]]; then
+    exec "${command[@]}"
+fi
+
+# --hud: when the game closes, MangoHud's per-frame log becomes <log name>-frametimes.csv
+# (Application, TimeInSeconds, MsBetweenPresents: one row per real frame, nothing averaged).
+save_frametimes() {
+    [[ $hud == 1 ]] || return 0
+    local raw
+    raw=$(ls -t "$framelog_dir"/*.csv 2>/dev/null | grep -v '_summary\.csv$' | head -1)
+    if [[ -n $raw ]]; then
+        "$here/victory-frametimes" "$raw" "${log%.log}-frametimes.csv" victory.exe ||
+            printf 'Could not convert the frame-time log %s\n' "$raw"
+    else
+        printf 'No MangoHud frame-time log was written in %s\n' "$framelog_dir"
+    fi
+}
+# --hud with gamescope: a screenshot of the game's own image (3840x2160 in --lab, fps counter
+# included) every 45 s from 60 s on, to ~/Videos/GTA VI Tests/<log name>-shot-NN-<W>x<H>.png.
+shots_dir="$(xdg-user-dir VIDEOS 2>/dev/null || echo "$HOME/Videos")/GTA VI Tests"
+shooter=""
+take_screenshots() {
+    set +e +o pipefail      # a missing gamescope (game closing) must not end this loop with an error
+    local n=0 sock tmp size
+    sleep 60
+    while kill -0 "$$" 2>/dev/null; do
+        sock=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" 2>/dev/null | grep -E '^gamescope-[0-9]+$' | head -1)
+        if [[ -n $sock ]]; then
+            n=$((n + 1)); tmp="$shots_dir/.shot-$$.png"; rm -f "$tmp"
+            GAMESCOPE_WAYLAND_DISPLAY=$sock gamescopectl screenshot "$tmp" >/dev/null 2>&1 || true
+            sleep 3
+            if [[ -s $tmp ]]; then
+                size=$(file -b "$tmp" | grep -oE '[0-9]+ x [0-9]+' | tr -d ' ')
+                mv "$tmp" "$shots_dir/$(basename "${log%.log}")-shot-$(printf %02d $n)-$size.png"
+            fi
+        fi
+        sleep 42
+    done
+}
+if [[ $hud == 1 && $gamescope == 1 && $frame_test == 0 ]] && command -v gamescopectl >/dev/null; then
+    mkdir -p "$shots_dir"
+    take_screenshots &
+    shooter=$!
+fi
+stop_screenshots() {
+    [[ -n $shooter ]] && kill "$shooter" 2>/dev/null || true
+    rm -f "$shots_dir/.shot-$$.png"
+    local shots
+    shots=$(ls "$shots_dir/$(basename "${log%.log}")"-shot-*.png 2>/dev/null | wc -l)
+    ((shots)) && printf 'Screenshots saved: %s in %s\n' "$shots" "$shots_dir"
+    return 0
+}
+# --lab: gather the run (upload file, numbers, 4K screenshots, video) into a Desktop folder.
+lab_report() {
+    [[ $lab == 1 ]] || return 0
+    "$here/victory-lab-report" "$log" || printf 'Could not build the Lab report folder (run Launcher/victory-lab-report %s)\n' "$log"
+}
+# --lod-probe: a screenshot 11 s into every phase the probe logs, to Logs/<log name>-lodprobe/.
+probe_shooter=""
+probe_screenshots() {
+    set +e +o pipefail
+    local dir="${log%.log}-lodprobe" line n field by sock
+    mkdir -p "$dir"
+    tail -n 0 -F "$log" 2>/dev/null | while IFS= read -r line; do
+        [[ $line =~ lod\ probe:\ phase\ ([0-9]+)\ (settings|title)\+(0x[0-9a-f]+)\ x([0-9.]+) ]] || continue
+        n=${BASH_REMATCH[1]} field=${BASH_REMATCH[3]} by=${BASH_REMATCH[4]}
+        (
+            sleep 11
+            sock=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" 2>/dev/null | grep -E '^gamescope-[0-9]+$' | head -1)
+            [[ -n $sock ]] && GAMESCOPE_WAYLAND_DISPLAY=$sock gamescopectl screenshot \
+                "$dir/phase-$(printf %02d "$n")-$field-x$by.png" >/dev/null 2>&1
+        ) &
+    done
+}
+# --lod-probe-load: screenshots 20, 40, 60 and 90 s after the first in-world 5-s sample (>1000 draws).
+load_screenshots() {
+    set +e +o pipefail
+    local dir="${log%.log}-lodprobe" sock at sounds=/usr/share/sounds/freedesktop/stereo
+    mkdir -p "$dir"
+    cue() { paplay "$sounds/$1.oga" >/dev/null 2>&1 & }
+    wait_until() { local left=$(( launched + $1 - $(date +%s) )); ((left > 0)) && sleep "$left"; }
+    wait_until $((measure_at - 10)); cue bell
+    wait_until "$measure_at"; cue message-new-instant
+    for at in 10 30 50 80; do
+        wait_until $((measure_at + at))
+        sock=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" 2>/dev/null | grep -E '^gamescope-[0-9]+$' | head -1)
+        [[ -n $sock ]] && GAMESCOPE_WAYLAND_DISPLAY=$sock gamescopectl screenshot "$dir/measure-$(printf %03d $((measure_at + at)))s.png" >/dev/null 2>&1
+    done
+    wait_until $((measure_at + 90)); cue complete
+    printf 'lod measure: done, quit the game now\n'
+}
+# --lod-probe-sliders: the same sound cues as --lod-probe-load (bell 10 s before, chime at the start,
+# "complete" when the 8 phases are over).
+slider_cues=""
+if [[ $lod_sliders == 1 || $profile == 1 ]]; then
+    cue_end=$((measure_at + 8 * 20 + 5))
+    [[ $lod_globals == 1 ]] && cue_end=$((measure_at + 12 * 15 + 5))
+    [[ $profile == 1 ]] && cue_end=$((measure_at + 100))
+    (
+        set +e
+        sounds=/usr/share/sounds/freedesktop/stereo
+        wait_until() { local left=$(( launched + $1 - $(date +%s) )); ((left > 0)) && sleep "$left"; }
+        wait_until $((measure_at - 10)); paplay "$sounds/bell.oga" >/dev/null 2>&1
+        wait_until "$measure_at"; paplay "$sounds/message-new-instant.oga" >/dev/null 2>&1
+        wait_until "$cue_end"; paplay "$sounds/complete.oga" >/dev/null 2>&1
+        printf 'lod measure: done, quit the game now\n'
+    ) &
+    slider_cues=$!
+fi
+if [[ $gamescope == 1 ]] && command -v gamescopectl >/dev/null; then
+    if [[ $lod_probe == 1 ]]; then
+        probe_screenshots &
+        probe_shooter=$!
+    elif [[ -n $lod_load ]]; then
+        load_screenshots &
+        probe_shooter=$!
+    fi
+fi
+stop_probe() {
+    [[ -n $slider_cues ]] && { pkill -P "$slider_cues" 2>/dev/null; kill "$slider_cues" 2>/dev/null; }
+    if [[ $profile == 1 ]]; then
+        [[ -s $profile_file ]] && printf 'Profile saved: %s\n' "$profile_file" ||
+            printf 'No profile was written (the game closed before %s s?)\n' "$((measure_at + 95))"
+    fi
+    [[ $lod_probe == 1 || -n $lod_load ]] || return 0
+    [[ -n $probe_shooter ]] && pkill -P "$probe_shooter" 2>/dev/null; kill "$probe_shooter" 2>/dev/null
+    "$here/victory-lod-report" "$log" | tee "${log%.log}-lodprobe.txt"
+}
+finish() {
+    # Every step runs even if one fails: set -e must not cut this short (it once left the recorder running).
+    set +e +o pipefail
+    stop_screenshots; stop_recording; save_frametimes; lab_report; stop_probe
+}
+stop_recording() { :; }
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+status=0
+if [[ $record != 1 ]]; then
+    "${command[@]}" || status=$?
+    exit "$status"
+fi
+
+# --record: the recorder runs from just before the game until it closes (or this script is stopped).
+videos="$(xdg-user-dir VIDEOS 2>/dev/null || echo "$HOME/Videos")/GTA VI Tests"
+mkdir -p "$videos"
+video="$videos/$(basename "${log%.log}").mp4"
+gpu-screen-recorder -w "$record_on" -f 60 -k hevc -q very_high -a default_output -ac aac -o "$video" &
+recorder=$!
+stop_recording() {
+    if kill -0 "$recorder" 2>/dev/null; then
+        kill -INT "$recorder"; wait "$recorder" 2>/dev/null || true
+        printf 'Recording saved: %s\n' "$video"
+    fi
+}
+printf 'Recording %s to %s\n' "$record_on" "$video"
+status=0
+"${command[@]}" || status=$?
+exit "$status"

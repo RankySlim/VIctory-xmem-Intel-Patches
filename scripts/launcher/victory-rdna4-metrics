@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Sample memory pressure and GPU memory while a VIctory test is running."""
+import csv
+from datetime import datetime
+from pathlib import Path
+import sys
+import time
+
+output, launcher_pid, runtime = sys.argv[1:]
+launcher = Path("/proc") / launcher_pid
+gpu = Path("/sys/bus/pci/devices/0000:03:00.0")
+program = (runtime.replace("/", "\\") + "\\victory.exe").encode().lower()
+
+def read_number(path):
+    try:
+        return int(path.read_text())
+    except OSError:
+        return ""
+
+with open(output, "w", newline="", buffering=1) as stream:
+    rows = csv.writer(stream)
+    rows.writerow(("time", "ram_available_kib", "swap_used_kib", "vram_used_bytes",
+                   "gtt_used_bytes", "victory_rss_kib"))
+    while launcher.exists():
+        mem = {line.split(":")[0]: line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()}
+        rss = ""
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                cmd = (proc / "cmdline").read_bytes().split(b"\0", 1)[0].lower()
+                if cmd.endswith(program):
+                    rss = next((line.split()[1] for line in (proc / "status").read_text().splitlines()
+                                if line.startswith("VmRSS:")), "")
+                    break
+            except OSError:
+                continue
+        rows.writerow((datetime.now().astimezone().isoformat(timespec="seconds"),
+                       mem["MemAvailable"], int(mem["SwapTotal"]) - int(mem["SwapFree"]),
+                       read_number(gpu / "mem_info_vram_used"), read_number(gpu / "mem_info_gtt_used"), rss))
+        time.sleep(5)

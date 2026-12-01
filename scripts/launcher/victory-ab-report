@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Summarize a `victory-gta6 --ab` run: frame time per combination and each switch's effect.
+
+Usage: victory-ab-report [LOG]   (default: newest ab-*.log)
+"""
+import re
+import statistics
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+logs = Path(__file__).resolve().parent.parent / "Logs"
+log = Path(sys.argv[1]) if len(sys.argv) > 1 else max(logs.glob("ab*.log"), key=lambda p: p.stat().st_mtime, default=None)
+if log is None:
+    sys.exit("No ab-*.log found. Run: victory-gta6 --ab")
+
+PHASE = re.compile(r"A/B phase (\d+) bits (\d+) on \[([^\]]*)\]: (\d+) frames, mean ([\d.]+) ms, median ([\d.]+), p90 ([\d.]+), (\d+) draws")
+SWITCHES = re.compile(r"VICTORY_AB=\S*?,(\S+)")
+
+phases = []
+for line in log.open(errors="replace"):
+    if m := PHASE.search(line):
+        n, bits, on, frames, mean, median, p90, draws = m.groups()
+        if int(frames) >= 30 and int(draws) >= 2000:  # skip phases cut short or still loading
+            phases.append((int(bits), on.split(), int(frames), float(mean), float(median), float(p90), int(draws)))
+if len(phases) < 6:
+    sys.exit(f"{log.name}: only {len(phases)} usable phases. Stand in one spot longer (~10 min).")
+
+names = sorted({s for p in phases for s in p[1]}, key=lambda s: min(p[0] for p in phases if s in p[1]))
+by_bits = defaultdict(list)
+for p in phases:
+    by_bits[p[0]].append(p)
+
+print(f"{log.name}: {len(phases)} phases\n")
+print(f"{'switches on':58} {'n':>3} {'median ms':>10} {'p90 ms':>7} {'fps':>5} {'draws':>6}")
+rows = []
+for bits, ps in by_bits.items():
+    med = statistics.median(p[4] for p in ps)
+    rows.append((med, bits, ps))
+for med, bits, ps in sorted(rows):
+    label = " ".join(s.removeprefix("VICTORY_") for s in ps[0][1]) or "(none: current settings)"
+    print(f"{label:58} {len(ps):3} {med:10.1f} {statistics.median(p[5] for p in ps):7.1f} "
+          f"{1000/med:5.1f} {statistics.mean(p[6] for p in ps):6.0f}")
+
+def solve(X, y):
+    """Least squares with standard errors."""
+    n = len(X[0])
+    A = [[sum(r[i] * r[j] for r in X) for j in range(n)] for i in range(n)]
+    inv = [[float(i == j) for j in range(n)] for i in range(n)]
+    for i in range(n):
+        p = max(range(i, n), key=lambda r: abs(A[r][i]))
+        A[i], A[p], inv[i], inv[p] = A[p], A[i], inv[p], inv[i]
+        d = A[i][i]
+        A[i] = [a / d for a in A[i]]; inv[i] = [a / d for a in inv[i]]
+        for r in range(n):
+            if r != i:
+                f = A[r][i]
+                A[r] = [a - f * c for a, c in zip(A[r], A[i])]; inv[r] = [a - f * c for a, c in zip(inv[r], inv[i])]
+    xy = [sum(X[k][j] * y[k] for k in range(len(X))) for j in range(n)]
+    b = [sum(inv[i][j] * xy[j] for j in range(n)) for i in range(n)]
+    res = [y[k] - sum(c * x for c, x in zip(b, X[k])) for k in range(len(X))]
+    s2 = sum(r * r for r in res) / max(len(X) - n, 1)
+    return b, [(inv[i][i] * s2) ** 0.5 for i in range(n)], s2 ** 0.5
+
+# Frame time rises with draws (the scene), so each switch's effect is fitted with draws held equal.
+X = [[1, p[6] / 1000] + [int(name in p[1]) for name in names] for p in phases]
+b, se, sd = solve(X, [p[4] for p in phases])
+print(f"\nEach switch, corrected for draw count ({b[1]:.2f} ms per 1000 draws; scatter {sd:.1f} ms):")
+print("negative = faster. Trust it when |effect| is at least twice the ± figure.")
+for name, c, e in zip(names, b[2:], se[2:]):
+    verdict = ("faster" if c < 0 else "slower") if abs(c) >= 2 * e else "too close to call"
+    print(f"  {name:28} {c:+6.1f} ± {e:.1f} ms   {verdict}")
+print("\nDraw counts differ between phases if you moved; only compare runs where you stood still.")

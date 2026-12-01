@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Gather one Lab test run into a folder on the Desktop, ready for the report form.
+
+Usage: victory-lab-report [LAB_LOG] [--video FILE]
+       (default: the newest Logs/lab-*.log; the video is found by name, or else the newest .mp4 in
+       ~/Videos/GTA VI Tests saved during or up to 15 minutes after the run)
+
+The folder holds:
+  frametimes-UPLOAD.csv       the per-frame log for the form's upload box (whole run, unchanged)
+  report.txt                  the numbers and settings to type into the form
+  screenshots/                4K screenshots taken while in the world (for #evidence)
+  video.mp4                   the run's recording (a hard link: no extra disk space)
+  memory-5s.csv, fps-5s.csv   the 5-second samples the numbers come from
+Nothing here is averaged into the upload file or edited: the summary reads the run's own logs.
+"""
+import csv
+import datetime as dt
+import os
+import re
+import shutil
+import statistics as st
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+logs = root / "Logs"
+args = sys.argv[1:]
+video_arg = None
+if "--video" in args:
+    i = args.index("--video"); video_arg = Path(args[i + 1]); del args[i:i + 2]
+log = Path(args[0]) if args else max(logs.glob("lab-*.log"), key=lambda p: p.stat().st_mtime, default=None)
+if log is None or not log.exists():
+    sys.exit("No Lab log found (Logs/lab-*.log). Run the Lab Test first.")
+name = log.stem                                   # lab-YYYYMMDD-HHMMSS[-rt]
+ansi = re.compile(r"\x1b\[[0-9;]*m")
+text = ansi.sub("", log.read_text(errors="ignore"))
+local = lambda iso: dt.datetime.fromisoformat(iso).replace(tzinfo=dt.timezone.utc).astimezone().replace(tzinfo=None)
+
+def home(p):
+    return str(p).replace(str(Path.home()), "~")
+
+# --- settings, from the log --------------------------------------------------------------------
+def find(pattern):
+    m = re.search(pattern, text)
+    return m.group(1) if m else None
+fsr = re.search(r'Selected Series X FSR .*?preset="(\w+)".*?expected_render=\[(\d+), (\d+)\] output=\((\d+), (\d+)\)', text)
+fsr_version = find(r'FidelityFX: selected PC upscaler .*?version="([\d.]+)"')
+lab_mode = "LAB TEST MODE" in text
+rt = find(r"ray tracing (ON|OFF)")
+fg_off = "frame generation OFF" in text and "fg=0" in text
+runtime = find(r"selected PC upscaler folder=Z:\\.*?\\VIctory\\([\w-]+)\\fidelityfx")
+exe = find(r"victory\.exe sha256 ([0-9a-f]+)")
+settings_src = find(r"settings from (\w+)")
+
+# --- in-world window, from VIctory's 5-second samples (a sample covers the 5 s before it) ------
+samples = []
+for m in re.finditer(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z\s+INFO victory_gpu::host: ([\d.]+) fps, ([\d.]+) ms/frame "
+                     r"\(([\d.]+) preparing.*?\), (\d+) draws/frame", text):
+    samples.append((local(m[1]), float(m[2]), float(m[3]), float(m[4]), int(m[5])))
+world = [s for s in samples if s[4] > 1000]
+if not world:
+    sys.exit(f"{log.name}: no in-world samples (the game never left the menus?)")
+# The first sample past the menus still covers the world appearing (e.g. 5 fps, 190 ms frames, few
+# draws): it is counted as loading, like the menus before it.
+if len(world) > 1:
+    world = world[1:]
+w0, w1 = world[0][0] - dt.timedelta(seconds=5), world[-1][0]
+run_start = samples[0][0] - dt.timedelta(seconds=5)
+
+# --- per-frame log ------------------------------------------------------------------------------
+upload = logs / f"{name}-frametimes.csv"
+frames = []
+mango = sorted((logs / f"mangohud-{name}").glob("*.csv"), key=lambda p: p.stat().st_mtime)
+mango = [p for p in mango if not p.name.endswith("_summary.csv")]
+if mango:
+    rows = list(csv.reader(mango[-1].open(newline="")))
+    h = next(i for i, r in enumerate(rows) if r and r[0] == "fps" and "frametime" in r)
+    cols = rows[h]; ft, el = cols.index("frametime"), cols.index("elapsed")
+    t0 = dt.datetime.strptime(re.search(r"(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)", mango[-1].name)[1], "%Y-%m-%d_%H-%M-%S")
+    frames = [(t0 + dt.timedelta(seconds=int(r[el]) / 1e9), float(r[ft])) for r in rows[h + 1:] if len(r) == len(cols)]
+
+def per_frame(ms):
+    s = sorted(ms); n = len(s)
+    return dict(n=n, avg=1000 / st.mean(ms), median=1000 / st.median(ms),
+                low1=1000 / st.mean(s[-max(1, n // 100):]), low01=1000 / st.mean(s[-max(1, n // 1000):]),
+                worst=s[-1], over200=sum(x > 200 for x in s))
+
+# --- memory -------------------------------------------------------------------------------------
+mem_total = int(next(l.split()[1] for l in open("/proc/meminfo") if l.startswith("MemTotal:")))
+mem_rows = []
+mem_file = logs / f"{name}.csv"
+if mem_file.exists():
+    for r in csv.DictReader(mem_file.open()):
+        t = dt.datetime.fromisoformat(r["time"]).replace(tzinfo=None)
+        if w0 <= t <= w1 and r["vram_used_bytes"]:
+            mem_rows.append(r)
+def mem(f):
+    v = [f(r) for r in mem_rows]; v = [x for x in v if x is not None]
+    return (st.mean(v), max(v)) if v else None
+GiB = 1024 ** 3
+ram_sys = mem(lambda r: (mem_total - int(r["ram_available_kib"])) * 1024 / GiB)
+ram_game = mem(lambda r: int(r["victory_rss_kib"]) * 1024 / GiB if r["victory_rss_kib"] else None)
+vram = mem(lambda r: int(r["vram_used_bytes"]) / GiB)
+gtt = mem(lambda r: int(r["gtt_used_bytes"]) / GiB)
+swap = mem(lambda r: int(r["swap_used_kib"]) * 1024 / GiB)
+vram_total = None
+for card in Path("/sys/class/drm").glob("card*/device/mem_info_vram_total"):
+    vram_total = max(vram_total or 0, int(card.read_text()) / GiB)
+
+# --- output folder --------------------------------------------------------------------------------
+desktop = Path(subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True).stdout.strip() or Path.home() / "Desktop")
+stamp = dt.datetime.strptime(re.search(r"(\d{8}-\d{6})", name)[1], "%Y%m%d-%H%M%S")
+out = desktop / f"GTA VI Lab Report {stamp:%Y-%m-%d %H-%M}{' RT' if name.endswith('-rt') else ''}"
+out.mkdir(parents=True, exist_ok=True)
+notes = []
+
+if upload.exists():
+    shutil.copy2(upload, out / "frametimes-UPLOAD.csv")
+else:
+    notes.append("No per-frame log for this run (it was started without --hud): the form's upload box needs one.")
+
+with (out / "fps-5s.csv").open("w", newline="") as f:
+    w = csv.writer(f); w.writerow(["local_time", "fps", "frame_time_ms", "cpu_prep_ms", "draws_per_frame", "in_world"])
+    for s in samples:
+        w.writerow([f"{s[0]:%H:%M:%S}", s[1], s[2], s[3], s[4], s[4] > 1000])
+if mem_file.exists():
+    shutil.copy2(mem_file, out / "memory-5s.csv")
+
+videos = Path(subprocess.run(["xdg-user-dir", "VIDEOS"], capture_output=True, text=True).stdout.strip() or Path.home() / "Videos") / "GTA VI Tests"
+video = video_arg
+if video is None and videos.exists():
+    named = [videos / f"{name}.mp4", videos / f"{name}-trimmed.mp4"]
+    video = next((v for v in named if v.exists()), None)
+    if video is None:
+        late = w1 + dt.timedelta(minutes=15)
+        cands = [v for v in videos.glob("*.mp4") if run_start <= dt.datetime.fromtimestamp(v.stat().st_mtime) <= late]
+        video = max(cands, key=lambda v: v.stat().st_mtime, default=None)
+if video and video.exists():
+    dest = out / "video.mp4"
+    if dest.exists():
+        dest.unlink()
+    try:
+        os.link(video, dest)
+    except OSError:
+        shutil.copy2(video, dest)
+else:
+    notes.append("No recording found for this run.")
+
+shots_in, shots_other = [], []
+for p in sorted(videos.glob(f"{name}-shot-*.png")) if videos.exists() else []:
+    t = dt.datetime.fromtimestamp(p.stat().st_mtime)
+    four_k = p.stem.endswith("3840x2160")
+    (shots_in if four_k and w0 <= t <= w1 + dt.timedelta(seconds=10) else shots_other).append(p)
+if shots_in:
+    (out / "screenshots").mkdir(exist_ok=True)
+    for p in shots_in:
+        shutil.copy2(p, out / "screenshots" / p.name)
+elif not shots_other:
+    notes.append("No screenshots for this run (they are taken with --hud since 2026-11-30 14:50).")
+if shots_other:
+    notes.append(f"{len(shots_other)} other screenshot(s) left in {home(videos)}: not 3840x2160, or taken in a menu.")
+
+# --- report.txt ------------------------------------------------------------------------------------
+wf = per_frame([ms for t, ms in frames if w0 <= t <= w1]) if frames else None
+allf = per_frame([ms for _, ms in frames]) if frames else None
+fps5 = [s[1] for s in world]
+L = []
+add = L.append
+add(f"GTA VI Lab test report: run {stamp:%Y-%m-%d %H:%M:%S}")
+add("=" * 60)
+add("")
+add("FORM ANSWERS")
+add(f"  Build                 VIctory-RDNA4-linux (anoyarou, 0b71f37) + Intel SSE4a patch; not in the Lab's")
+add(f"                        list: ask #lab-help which entry to use")
+if fsr:
+    add(f"  Upscaler              FSR {fsr_version or '?'} ({fsr[1].capitalize()}), {fsr[2]}x{fsr[3]} -> {fsr[4]}x{fsr[5]}")
+add(f"  Frame generation      {'Off' if fg_off else 'CHECK: not confirmed off'}")
+add(f"  Ray tracing           {(rt or '?').capitalize() if rt else '?'}")
+if wf:
+    add(f"  Average fps           {wf['avg']:.1f}   (per-frame, in the world)")
+else:
+    add(f"  Average fps           {1000 / st.mean([s[2] for s in world]):.1f}   (5-second samples, in the world)")
+add(f"  Lowest fps            {min(fps5):.1f}   (lowest 5-second average)")
+add(f"  Highest fps           {max(fps5):.1f}   (highest 5-second average; the game caps at 30)")
+if wf:
+    add(f"  1% low fps            {wf['low1']:.1f}")
+if ram_sys:
+    add(f"  RAM                   {ram_sys[0]:.1f} GB system average, {ram_sys[1]:.1f} GB peak"
+        + (f"; game alone {ram_game[0]:.1f} GB average" if ram_game else ""))
+if vram:
+    add(f"  VRAM                  {vram[0]:.1f} GB average, {vram[1]:.1f} GB peak" + (f" of {vram_total:.1f} GB" if vram_total else ""))
+add(f"  Frame-time upload     frametimes-UPLOAD.csv" if upload.exists() else "  Frame-time upload     (none for this run)")
+add(f"  Evidence              post a file from screenshots/ in #evidence, paste the message link" if shots_in
+    else "  Evidence              (no in-world 4K screenshot for this run)")
+add("")
+add("CHECKS AGAINST THE LAB'S RULE")
+ok = lambda b: "OK " if b else "NO "
+if fsr:
+    add(f"  {ok(fsr.group(4, 5) == ('3840', '2160'))} output 3840x2160            (log: output=({fsr[4]}, {fsr[5]}))")
+    add(f"  {ok(fsr.group(2, 3) == ('2560', '1440'))} render 2560x1440, Quality   (log: expected_render=[{fsr[2]}, {fsr[3]}], preset {fsr[1]})")
+else:
+    add("  NO  FSR line not found in the log")
+add(f"  {ok(fg_off)} no frame generation        (launcher: FSR FG off, lsfg-vk disabled)")
+add(f"  {ok(lab_mode)} started in Lab mode         (gamescope: no upscaling filter, scales down only)")
+add("")
+add("DETAILS")
+add(f"  In the world          {w0:%H:%M:%S} - {w1:%H:%M:%S} ({(w1 - w0).seconds // 60} min {(w1 - w0).seconds % 60} s)")
+if wf:
+    add(f"  Per-frame, in world   {wf['n']} frames: avg {wf['avg']:.1f}, median {wf['median']:.1f}, 1% low {wf['low1']:.1f}, "
+        f"0.1% low {wf['low01']:.1f} fps; {wf['over200']} frame(s) over 200 ms, worst {wf['worst']:.0f} ms")
+if allf:
+    add(f"  Per-frame, whole run  {allf['n']} frames (menus and loading included; this is the upload file): "
+        f"avg {allf['avg']:.1f}, 1% low {allf['low1']:.1f} fps")
+add(f"  5-second samples      {len(world)} in the world: lowest {min(fps5):.1f}, highest {max(fps5):.1f} fps")
+for label, v in (("System RAM", ram_sys), ("Game RAM", ram_game), ("VRAM", vram), ("GPU data in RAM (GTT)", gtt), ("Swap", swap)):
+    if v:
+        add(f"  {label:21} average {v[0]:.2f} GiB, peak {v[1]:.2f} GiB")
+add(f"  Build files           {runtime or '?'} (victory.exe {exe or '?'}), settings {settings_src or '?'}")
+add(f"  Video                 {home(video) if video and video.exists() else 'none'}")
+add(f"  Full log              {home(log)}")
+add("")
+add("NOTES")
+add("  In the world = from the second 5-second sample past the menus (the first still shows")
+add("  the world loading in) to the last one before closing.")
+add("  Lowest/highest are 5-second averages: single frames include loading hitches and timing")
+add("  artefacts that do not describe play. The upload file is the whole run, unedited.")
+for n in notes:
+    add(f"  {n}")
+(out / "report.txt").write_text("\n".join(L) + "\n")
+print(f"Lab report folder: {out}")
+print("\n".join(L[3:20]))

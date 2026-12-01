@@ -1,0 +1,2545 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RankySlim <167657899+RankySlim@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 09:25:11 +0000
+Subject: [PATCH] In-game settings menu (F10), picture grading, FSR to the
+ asked output, low latency, texture filtering
+
+Ported from RankySlim's local VIctory-RDNA4-linux tree (anoyarou 0b71f37 +
+local changes, 2026-12-01), three-way:
+- live.rs / grade.rs / host/menu.rs: F10 or View+Menu menu (resolution,
+  upscaler, frame generation, FPS limit, low latency, texture filtering,
+  FSR sharpness, picture: sharpen..gamma, stats), saved in
+  <VICTORY_DATA_DIR>/live-settings.txt; input gated in gameinput.rs.
+- host/menu_panel.rs: the CPU canvas, font and upload of the old F3 panel,
+  for the menu only (this tree's F3 panel draws on the card); panel.rs
+  gains is_shown/set_shown for the menu's Stats line.
+- fsr_4k.rs / run.rs: FSR outputs at VICTORY_OUTPUT, not always 4K.
+- antilag.rs + frame.rs: VICTORY_ANTI_LAG, VICTORY_FRONT_EDGE,
+  VICTORY_PRECISE_WAITS.
+- sampler.rs + descriptor/host.rs + pipeline/host.rs: VICTORY_ANISO.
+- framegen.rs: the menu's frame generation switch.
+Left out: kernel write tracking (kview), the unified-memory staging
+feature, the view-sharding and submit-time experiments, LOD probes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ apps/victory/src/fsr_4k.rs                   |  18 +-
+ apps/victory/src/run.rs                      |   9 +-
+ crates/victory-gpu/src/antilag.rs            | 111 +++
+ crates/victory-gpu/src/descriptor/host.rs    |   6 +-
+ crates/victory-gpu/src/frame.rs              | 205 ++++-
+ crates/victory-gpu/src/framegen.rs           |   7 +
+ crates/victory-gpu/src/grade.rs              | 251 ++++++
+ crates/victory-gpu/src/host.rs               |  82 +-
+ crates/victory-gpu/src/host/menu.rs          | 157 ++++
+ crates/victory-gpu/src/host/menu_panel.rs    | 428 +++++++++++
+ crates/victory-gpu/src/host/panel.rs         |  16 +
+ crates/victory-gpu/src/lib.rs                |   5 +
+ crates/victory-gpu/src/live.rs               | 768 +++++++++++++++++++
+ crates/victory-gpu/src/pipeline/host.rs      |   1 +
+ crates/victory-gpu/src/sampler.rs            |  82 ++
+ crates/victory-hle/src/modules/fidelityfx.rs |   6 +
+ crates/victory-hle/src/modules/gameinput.rs  |  11 +
+ crates/victory-loader/src/resolution.rs      |   2 +-
+ 18 files changed, 2145 insertions(+), 20 deletions(-)
+ create mode 100644 crates/victory-gpu/src/antilag.rs
+ create mode 100644 crates/victory-gpu/src/grade.rs
+ create mode 100644 crates/victory-gpu/src/host/menu.rs
+ create mode 100644 crates/victory-gpu/src/host/menu_panel.rs
+ create mode 100644 crates/victory-gpu/src/live.rs
+
+diff --git a/apps/victory/src/fsr_4k.rs b/apps/victory/src/fsr_4k.rs
+index d34fea26..411c787b 100644
+--- a/apps/victory/src/fsr_4k.rs
++++ b/apps/victory/src/fsr_4k.rs
+@@ -61,12 +61,14 @@ impl FsrPreset {
+         }
+     }
+ 
+-    pub(super) fn render_size(self) -> [u32; 2] {
+-        [3840.0, 2160.0].map(|size| (size * self.render_scale()) as u32)
++    pub(super) fn render_size(self, output: (u32, u32)) -> [u32; 2] {
++        [output.0, output.1].map(|size| (size as f32 * self.render_scale()) as u32)
+     }
+ }
+ 
+-pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Result<()> {
++pub(super) fn prepare_fsr_4k(
++    image: &mut PreparedImage, preset: FsrPreset, output: (u32, u32),
++) -> Result<()> {
+     ensure!(
+         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+         "FSR at 4K is unavailable for this retail game build"
+@@ -134,9 +136,9 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
+         renderer = 7,
+         preset = preset.name(),
+         quality = preset.mode(),
+-        expected_render = ?preset.render_size(),
+-        output = ?[3840, 2160],
+-        "Selected Series X FSR with the stock 4K frontend"
++        expected_render = ?preset.render_size(output),
++        ?output,
++        "Selected Series X FSR"
+     );
+     Ok(())
+ }
+@@ -172,7 +174,7 @@ mod tests {
+             let mut image = victory_loader::prepare(&bytes).unwrap();
+             let scanout = *field::<5>(&mut image, 0x0247_ad4a).unwrap();
+             let settings = *field::<8>(&mut image, 0x0580_48d4).unwrap();
+-            prepare_fsr_4k(&mut image, preset).unwrap();
++            prepare_fsr_4k(&mut image, preset, (3840, 2160)).unwrap();
+             assert_eq!(*field::<16>(&mut image, SDR_MODE).unwrap(), STOCK_SDR_MODE);
+             assert_eq!(*field::<5>(&mut image, 0x0247_ad4a).unwrap(), scanout);
+             assert_eq!(*field::<8>(&mut image, 0x0580_48d4).unwrap(), settings);
+@@ -184,7 +186,7 @@ mod tests {
+                 *field::<4>(&mut image, 0x028e_f69b).unwrap(),
+                 u32::from(preset.mode()).to_le_bytes()
+             );
+-            assert_eq!(preset.render_size(), size);
++            assert_eq!(preset.render_size((3840, 2160)), size);
+             let disp = i32::from_le_bytes(*field::<4>(&mut image, 0x028e_f6b6).unwrap());
+             let reference = 0x028e_f6ba_u32.wrapping_add_signed(disp);
+             let scale = f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap());
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 6c15f9c9..973494be 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -71,12 +71,13 @@ pub fn run(
+     if execute {
+         victory_hle::known_pipelines::prepare_start()?;
+     }
++    let fsr_output = victory_loader::resolution::asked_output().unwrap_or((3840, 2160));
+     let image = if let Some(preset) = fsr {
+         anyhow::ensure!(
+             matches!(console, Console::SeriesX),
+             "FSR 4K requires Series X mode"
+         );
+-        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
++        fsr_4k::prepare_fsr_4k(&mut prepared, preset, fsr_output)?;
+         let dir = cfg.fidelityfx_dir.as_deref().context(
+             "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+         )?;
+@@ -86,8 +87,8 @@ pub fn run(
+             .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+         // SAFETY: Windows supports setting the environment across threads.
+         // No title code has run or queried DXGI yet.
+-        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+-        let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
++        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", fsr_output.0, fsr_output.1)) };
++        let cache = cfg.cache_subdir(&format!("images/fsr-{}-{}x{}-sdr", preset.name(), fsr_output.0, fsr_output.1))?;
+         victory_loader::load(&prepared, &cache)?
+     } else {
+         victory_loader::load(&prepared, &images)?
+@@ -269,7 +270,7 @@ pub fn run(
+     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
+     // VICTORY_UPSCALER; each off without it).
+     #[cfg(windows)]
+-    if execute && fsr.is_none() {
++    if execute && (fsr.is_none() || fsr_output != (3840, 2160)) {
+         let size = image.info().size_of_image as usize;
+         // SAFETY: the image stays mapped and nothing of it has run yet.
+         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+diff --git a/crates/victory-gpu/src/antilag.rs b/crates/victory-gpu/src/antilag.rs
+new file mode 100644
+index 00000000..2a44a107
+--- /dev/null
++++ b/crates/victory-gpu/src/antilag.rs
+@@ -0,0 +1,111 @@
++//! AMD Anti-Lag (`VICTORY_ANTI_LAG=1`), through vkd3d-proton's
++//! `IAmdExtAntiLagApi` on the host device (what AMD's Anti-Lag 2 SDK uses on
++//! Windows): set up once with the v1 data, then `UpdateAntiLagState(NULL)`
++//! at the start of every frame, before the title reads its input. vkd3d-proton
++//! turns that into `vkAntiLagUpdateAMD` (RADV's `VK_AMD_anti_lag`), where the
++//! driver sleeps the CPU so the GPU has no queue of frames waiting: the input
++//! of a frame is read as late as it can be.
++//!
++//! vkd3d-proton offers the interface only when the device has
++//! `VK_AMD_anti_lag` (and not `VK_NV_low_latency2`); without it this logs once
++//! and does nothing. Frame boundaries are the host's presents (no frame ids:
++//! vkd3d-proton passes no present information, as the AMD API has none).
++
++use std::ffi::c_void;
++use std::sync::Mutex;
++
++use windows::core::{GUID, HRESULT, Interface};
++
++/// `IID_IAmdExtAntiLagApi` (vkd3d-proton `vkd3d_device_vkd3d_ext.idl`, Wine
++/// `amdxc_interfaces.idl`).
++const IID_ANTI_LAG: GUID = GUID::from_u128(0x44085fbe_e839_40c5_bf38_0ebc5ab4d0a6);
++
++/// `AmdAntiLagAPIData_v1`: the mode setting.
++#[repr(C)]
++struct ApiDataV1 {
++    size: u32,
++    version: u32,
++    /// 1: on (vkd3d-proton: `eMode == 1`).
++    mode: u32,
++    control: *const u8,
++    control_len: u32,
++    /// The driver's own frame limit; 0: none (our frame clock limits).
++    max_fps: u32,
++}
++
++const _: () = assert!(std::mem::size_of::<ApiDataV1>() == 32);
++
++type Update = unsafe extern "system" fn(this: *mut c_void, data: *mut c_void) -> HRESULT;
++
++/// The interface pointer (kept for the run), or null when not offered.
++struct Api(*mut c_void);
++// SAFETY: a COM pointer that lives for the run; calls are serialised by the mutex.
++unsafe impl Send for Api {}
++
++static API: Mutex<Option<Api>> = Mutex::new(None);
++
++/// Whether it was asked for (read once).
++pub(crate) fn asked() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| crate::switch::on("VICTORY_ANTI_LAG"))
++}
++
++fn update(api: *mut c_void, data: *mut c_void) -> HRESULT {
++    // SAFETY: `api` is a live IAmdExtAntiLagApi; slot 3 is UpdateAntiLagState
++    // (after QueryInterface, AddRef, Release).
++    unsafe {
++        let vtable = *(api as *const *const usize);
++        let f: Update = std::mem::transmute(*vtable.add(3));
++        f(api, data)
++    }
++}
++
++/// The interface, set up on first use (once the host device exists).
++fn api() -> Option<std::sync::MutexGuard<'static, Option<Api>>> {
++    let mut slot = API.lock().unwrap_or_else(|e| e.into_inner());
++    if slot.is_none() {
++        let host = crate::host::host()?;
++        let mut out = std::ptr::null_mut();
++        // SAFETY: a live device; QueryInterface with a valid out pointer.
++        let hr = unsafe { host.device.query(&IID_ANTI_LAG, &mut out) };
++        if hr.is_err() || out.is_null() {
++            tracing::warn!(?hr, "AMD Anti-Lag: not offered by the driver (vkd3d-proton needs VK_AMD_anti_lag); off");
++            *slot = Some(Api(std::ptr::null_mut()));
++        } else {
++            let mut data = ApiDataV1 {
++                size: std::mem::size_of::<ApiDataV1>() as u32,
++                version: 1,
++                mode: 1,
++                control: std::ptr::null(),
++                control_len: 0,
++                max_fps: 0,
++            };
++            let hr = update(out, (&raw mut data).cast());
++            if hr.is_ok() {
++                tracing::info!("AMD Anti-Lag on (vkd3d-proton IAmdExtAntiLagApi -> VK_AMD_anti_lag)");
++                *slot = Some(Api(out));
++            } else {
++                tracing::warn!(?hr, "AMD Anti-Lag: set-up refused; off");
++                *slot = Some(Api(std::ptr::null_mut()));
++            }
++        }
++    }
++    Some(slot)
++}
++
++/// A frame begins (before the title reads input): the driver may sleep here.
++pub(crate) fn frame_begins() {
++    if !asked() {
++        return;
++    }
++    let Some(slot) = api() else { return };
++    let Some(Api(p)) = slot.as_ref() else { return };
++    if p.is_null() {
++        return;
++    }
++    let _span = crate::timeline::span("AMD Anti-Lag sleep");
++    let hr = update(*p, std::ptr::null_mut());
++    if hr.is_err() {
++        tracing::warn!(?hr, "AMD Anti-Lag: update failed");
++    }
++}
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 23d2e1c1..72c73049 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -4738,17 +4738,19 @@ fn make_descriptor(
+         }
+         View::Sampler(words) => {
+             // SAFETY: 13 words in the host's layout.
+-            let desc = unsafe {
++            let mut desc = unsafe {
+                 std::ptr::from_ref(words)
+                     .cast::<D3D12_SAMPLER_DESC>()
+                     .read_unaligned()
+             };
++            crate::sampler::upgrade(&mut desc);
+             // SAFETY: a slot of our sampler heap.
+             unsafe { device.CreateSampler(&desc, at) };
+             Some(None)
+         }
+         View::ConsoleSampler(words) => {
+-            let desc = crate::sampler::console(words);
++            let mut desc = crate::sampler::console(words);
++            crate::sampler::upgrade(&mut desc);
+             // SAFETY: a slot of our sampler heap.
+             unsafe { device.CreateSampler(&desc, at) };
+             Some(None)
+diff --git a/crates/victory-gpu/src/frame.rs b/crates/victory-gpu/src/frame.rs
+index 5b889d42..a70618b7 100644
+--- a/crates/victory-gpu/src/frame.rs
++++ b/crates/victory-gpu/src/frame.rs
+@@ -14,6 +14,23 @@
+ //! once); unset, the title's interval as before. The loader gives the title
+ //! the matching frame rate too (`victory_loader::frame_rate`), as the title
+ //! would otherwise keep to its 30 with a limiter of its own.
++//!
++//! Latency and pacing switches (the launcher's FPS limit and low-latency
++//! choices):
++//!
++//! - Waits are precise (`VICTORY_PRECISE_WAITS`, on unless `0`): sleep to
++//!   1.5 ms before the tick, then spin to it, as RTSS does; a plain sleep
++//!   under Wine wakes up to a millisecond or more late, unevenly.
++//! - Front-edge sync (`VICTORY_FRONT_EDGE=1`, RTSS's "latency" sync): the
++//!   title starts its frame at once (an origin poll) and waits before its
++//!   present, so time to spare is spent after it read its input. With this
++//!   the origin poll waits instead: until the next flip tick less the time a
++//!   frame's work takes (a running average from frame start to the flip wait,
++//!   plus twice its spread and 2 ms), so the frame is ready just at its tick
++//!   and its input is that much younger. A frame that overruns presents late
++//!   as before (a late flip wait ends at once), and the next one starts at once.
++//! - AMD Anti-Lag (`VICTORY_ANTI_LAG=1`, `crate::antilag`) at every frame
++//!   start, after the front-edge wait.
+ #![allow(clippy::not_unsafe_ptr_arg_deref)]
+ 
+ use crate::clock::Instant;
+@@ -31,6 +48,141 @@ const ORIGIN: u32 = 0;
+ /// frame early).
+ const TOKEN_ON_TIMEOUT: u32 = 2;
+ const SIXTIETH: Duration = Duration::from_micros(16_667);
++/// The flip event: the title's wait before each present.
++const FLIP: u32 = 2;
++/// How long before a tick a precise wait stops sleeping and spins.
++const SPIN: Duration = Duration::from_micros(1_500);
++/// Kept between a frame's predicted end and its tick (front-edge sync).
++const FRONT_MARGIN: Duration = Duration::from_millis(2);
++
++fn precise() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_PRECISE_WAITS").map_or(true, |v| v.trim() != "0"))
++}
++
++fn front_edge() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("VICTORY_FRONT_EDGE").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("front-edge frame sync on (VICTORY_FRONT_EDGE): frames start just in time for their tick");
++        }
++        on
++    })
++}
++
++/// Sleeps `d`: plainly, or (precise) to [`SPIN`] before the end and then
++/// spinning to it.
++fn sleep_for(d: Duration) {
++    if d.is_zero() {
++        return;
++    }
++    if !precise() {
++        std::thread::sleep(d);
++        return;
++    }
++    let end = Instant::now() + d;
++    if d > SPIN {
++        std::thread::sleep(d - SPIN);
++    }
++    let mut spins = 0u32;
++    while Instant::now() < end {
++        std::hint::spin_loop();
++        spins += 1;
++        if spins % 64 == 0 {
++            std::thread::yield_now();
++        }
++    }
++}
++
++/// A frame's work (frame start to the flip wait), for front-edge sync: a
++/// running average and spread, in seconds, and when the frame began.
++struct Work {
++    mean: f64,
++    spread: f64,
++    samples: u64,
++    begun: Option<Instant>,
++    /// Front-edge waits since the last report, and their sum (seconds).
++    waits: u64,
++    waited: f64,
++    reported: Option<Instant>,
++}
++
++static WORK: Mutex<Work> = Mutex::new(Work {
++    mean: 0.0,
++    spread: 0.0,
++    samples: 0,
++    begun: None,
++    waits: 0,
++    waited: 0.0,
++    reported: None,
++});
++
++fn work() -> std::sync::MutexGuard<'static, Work> {
++    WORK.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// The flip wait is reached: the frame's work is done.
++fn work_done() {
++    let mut w = work();
++    let Some(begun) = w.begun.take() else { return };
++    let took = begun.elapsed().as_secs_f64();
++    if took > 0.25 {
++        return; // loading or a hitch: not a frame's work
++    }
++    if w.samples == 0 {
++        w.mean = took;
++        w.spread = took * 0.1;
++    } else {
++        let gap = (took - w.mean).abs();
++        w.mean += (took - w.mean) / 8.0;
++        w.spread += (gap - w.spread) / 8.0;
++    }
++    w.samples += 1;
++}
++
++/// How long the origin poll waits under front-edge sync (zero: start now).
++fn front_edge_wait() -> Duration {
++    let (mean, spread, samples) = {
++        let w = work();
++        (w.mean, w.spread, w.samples)
++    };
++    if samples < 8 {
++        return Duration::ZERO;
++    }
++    let interval = match clock().as_ref() {
++        Some(c) if !c.interval.is_zero() => c.interval,
++        _ => return Duration::ZERO,
++    };
++    let (_, to_flip) = next_tick(FLIP);
++    let need = Duration::from_secs_f64(mean + 2.0 * spread) + FRONT_MARGIN;
++    to_flip.saturating_sub(need).min(interval)
++}
++
++/// A frame begins (its token handed out).
++fn frame_begins(front_waited: Duration) {
++    let now = Instant::now();
++    let mut w = work();
++    w.begun = Some(now);
++    if !front_edge() {
++        return;
++    }
++    w.waits += 1;
++    w.waited += front_waited.as_secs_f64();
++    let since = *w.reported.get_or_insert(now);
++    if now - since >= Duration::from_secs(5) {
++        tracing::info!(
++            work_ms = format_args!("{:.2}", w.mean * 1e3),
++            spread_ms = format_args!("{:.2}", w.spread * 1e3),
++            waited_ms = format_args!("{:.2}", w.waited * 1e3 / w.waits.max(1) as f64),
++            frames = w.waits,
++            "front-edge sync: a frame's work, and the wait moved before it (input that much younger)"
++        );
++        w.reported = Some(now);
++        w.waits = 0;
++        w.waited = 0.0;
++    }
++}
+ 
+ /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
+ /// title's (zero: no wait). Read once.
+@@ -206,6 +358,19 @@ pub(crate) extern "system" fn wait(
+     token: *mut u64,
+ ) -> HRESULT {
+     let origin = kind == ORIGIN;
++    if kind == FLIP {
++        work_done();
++    }
++    // Front-edge sync: an origin poll (the title would start its frame at
++    // once) first waits until the frame can just make its tick.
++    let mut front_waited = Duration::ZERO;
++    if origin && flags & TOKEN_ON_TIMEOUT != 0 && front_edge() {
++        front_waited = front_edge_wait();
++        if !front_waited.is_zero() {
++            let _called = crate::timeline::span("front-edge frame sync");
++            sleep_for(front_waited);
++        }
++    }
+     let (mut tick, mut wait) = next_tick(kind);
+     let limit = Duration::from_millis(u64::from(timeout_ms));
+     // A blocking wait for an event that has happened since the last wait
+@@ -222,9 +387,7 @@ pub(crate) extern "system" fn wait(
+         std::thread::sleep(limit);
+         TIMEOUT
+     } else {
+-        if !wait.is_zero() {
+-            std::thread::sleep(wait);
+-        }
++        sleep_for(wait);
+         last(kind).fetch_max(tick, Ordering::Relaxed);
+         S_OK
+     };
+@@ -237,6 +400,9 @@ pub(crate) extern "system" fn wait(
+     // A frame begun on a time-out takes no tick: its flip still does.
+     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+         // Tokens count frames (consecutive), not ticks.
++        #[cfg(windows)]
++        crate::antilag::frame_begins();
++        frame_begins(front_waited);
+         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+         pace::begun();
+         if !token.is_null() {
+@@ -367,6 +533,38 @@ mod tests {
+         assert_eq!(parse_ms("fast"), None);
+     }
+ 
++    #[test]
++    fn precise_sleeps_end_on_time() {
++        for ms in [0u64, 1, 3, 10] {
++            let d = Duration::from_millis(ms);
++            let before = Instant::now();
++            sleep_for(d);
++            let took = before.elapsed();
++            assert!(took >= d, "{ms} ms took {took:?}");
++            // Generous: a busy PC may wake the sleep part late.
++            assert!(took < d + Duration::from_millis(20), "{ms} ms took {took:?}");
++        }
++    }
++
++    /// `--ignored --nocapture`: how late plain and precise sleeps of 10 ms wake (on this PC).
++    #[test]
++    #[ignore]
++    fn sleep_lateness() {
++        for precise in [false, true] {
++            let mut late: Vec<f64> = (0..200)
++                .map(|_| {
++                    let d = Duration::from_millis(10);
++                    let before = Instant::now();
++                    if precise { sleep_for(d) } else { std::thread::sleep(d) }
++                    (before.elapsed().as_secs_f64() - d.as_secs_f64()) * 1e3
++                })
++                .collect();
++            late.sort_by(f64::total_cmp);
++            println!("precise={precise}: late by mean {:.3} ms, median {:.3}, p99 {:.3}, max {:.3}",
++                late.iter().sum::<f64>() / 200.0, late[100], late[198], late[199]);
++        }
++    }
++
+     #[test]
+     fn waits_end_on_ticks_and_count_frames() {
+         let null = std::ptr::null();
+@@ -395,7 +593,6 @@ mod tests {
+         // The title's loop (the clock is global, so in the same test): an
+         // origin poll that times out (and starts the frame), then a
+         // blocking flip wait. Each flip takes its own tick.
+-        const FLIP: u32 = 2;
+         // (The ticks are far apart, and it may take a few tries: a busy PC
+         // wakes a wait tens of milliseconds late at times.)
+         assert_eq!(set_interval(null, null, 60_000, 3, 0), S_OK);
+diff --git a/crates/victory-gpu/src/framegen.rs b/crates/victory-gpu/src/framegen.rs
+index 7eea66b3..02d7279f 100644
+--- a/crates/victory-gpu/src/framegen.rs
++++ b/crates/victory-gpu/src/framegen.rs
+@@ -983,6 +983,13 @@ impl Presentation {
+                 "FidelityFX frame generation: presents since the last report"
+             );
+         }
++        // The in-game menu's switch (`crate::live`): generation off, the
++        // proxy still presents.
++        if !crate::live::frame_generation() {
++            let _ = take_inputs();
++            self.disable(chain);
++            return false;
++        }
+         if ml_enabled() {
+             camera::clear();
+         }
+diff --git a/crates/victory-gpu/src/grade.rs b/crates/victory-gpu/src/grade.rs
+new file mode 100644
+index 00000000..a644285b
+--- /dev/null
++++ b/crates/victory-gpu/src/grade.rs
+@@ -0,0 +1,251 @@
++//! The in-game menu's picture settings ([`crate::live::grade`]): sharpening
++//! (contrast-adaptive, after AMD's CAS), white balance, brightness, contrast,
++//! saturation, vibrance and gamma, in one pass from the title's presented
++//! frame onto the swap chain's buffer, in place of the plain copy. Only
++//! while one of them is away from neutral, so it costs nothing otherwise.
++
++use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
++use windows::Win32::Graphics::Direct3D::ID3DBlob;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::core::{PCSTR, s};
++
++use crate::host::Host;
++use crate::live::Grade;
++
++const SOURCE: &str = r#"
++#define RS "RootConstants(num32BitConstants=10, b0), DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL)"
++Texture2D<float4> frame : register(t0);
++cbuffer Settings : register(b0) {
++    float sharpen, brightness, contrast, saturation, vibrance, warmth, gamma, encode;
++    uint2 size;
++};
++struct V { float4 at : SV_Position; };
++[RootSignature(RS)]
++V vs(uint id : SV_VertexID) {
++    V v;
++    float2 uv = float2((id << 1) & 2, id & 2);
++    v.at = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
++    return v;
++}
++float3 srgb(float3 c) {
++    c = saturate(c);
++    return lerp(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, step(c, 0.0031308));
++}
++float3 at(int2 p) {
++    p = clamp(p, int2(0, 0), int2(size) - 1);
++    float3 c = frame.Load(int3(p, 0)).rgb;
++    return encode > 0.5 ? srgb(c) : c;
++}
++[RootSignature(RS)]
++float4 ps(V v) : SV_Target {
++    int2 p = int2(v.at.xy);
++    float3 c = at(p);
++    if (sharpen > 0) {
++        float3 n = at(p + int2(0, -1)), s = at(p + int2(0, 1));
++        float3 w = at(p + int2(-1, 0)), e = at(p + int2(1, 0));
++        float3 lo = min(c, min(min(n, s), min(w, e)));
++        float3 hi = max(c, max(max(n, s), max(w, e)));
++        float3 amp = sqrt(saturate(min(lo, 1.0 - hi) / max(hi, 1e-5)));
++        float3 weight = amp * (-1.0 / lerp(8.0, 5.0, sharpen));
++        c = saturate((c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight));
++    }
++    c *= float3(1.0 + 0.1 * warmth, 1.0, 1.0 - 0.1 * warmth);
++    c = (c - 0.5) * (1.0 + contrast) + 0.5 + brightness;
++    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
++    float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
++    c = lerp(luma.xxx, c, (1.0 + saturation) * (1.0 + vibrance * (1.0 - saturate(chroma))));
++    c = pow(saturate(c), 1.0 / gamma);
++    return float4(c, 1);
++}
++"#;
++
++pub(crate) struct Grader {
++    root: ID3D12RootSignature,
++    pso: ID3D12PipelineState,
++    views: Vec<ID3D12DescriptorHeap>,
++}
++// SAFETY: D3D12 objects are free-threaded.
++unsafe impl Send for Grader {}
++// SAFETY: as above.
++unsafe impl Sync for Grader {}
++
++fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
++    let mut code: Option<ID3DBlob> = None;
++    let mut errors: Option<ID3DBlob> = None;
++    // SAFETY: the source and names live through the call; the out pointers are ours.
++    let made = unsafe {
++        D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("grade"), None, None, entry, target, 0, 0, &mut code, Some(&mut errors))
++    };
++    if let Err(e) = made {
++        if let Some(errors) = errors {
++            // SAFETY: the blob's own bytes.
++            let text = unsafe {
++                std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize())
++            };
++            tracing::warn!(errors = %String::from_utf8_lossy(text), "picture settings: shader not compiled");
++        }
++        return Err(e);
++    }
++    code.ok_or_else(windows::core::Error::empty)
++}
++
++/// The view the pass reads the presented frame through, and whether the
++/// shader must encode it to sRGB itself (an sRGB-typed frame reads linear,
++/// whereas the copy it replaces showed its encoded bytes).
++pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<(DXGI_FORMAT, bool)> {
++    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
++        || d.DepthOrArraySize != 1
++        || d.SampleDesc.Count != 1
++        || d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
++    {
++        return None;
++    }
++    Some(match d.Format.0 {
++        27 => (DXGI_FORMAT_R8G8B8A8_UNORM, false),
++        90 => (DXGI_FORMAT_B8G8R8A8_UNORM, false),
++        23 => (DXGI_FORMAT_R10G10B10A2_UNORM, false),
++        9 => (DXGI_FORMAT_R16G16B16A16_FLOAT, false),
++        29 | 91 => (d.Format, true),
++        10 | 24 | 28 | 87 => (d.Format, false),
++        _ => return None,
++    })
++}
++
++impl Grader {
++    pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
++        let (vs, ps) = (compile(s!("vs"), s!("vs_5_1"))?, compile(s!("ps"), s!("ps_5_1"))?);
++        // SAFETY: the blobs' own bytes, alive through the calls.
++        unsafe {
++            let bytes = |b: &ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
++            let device = &host.device;
++            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
++            let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
++                pShaderBytecode: b.GetBufferPointer(),
++                BytecodeLength: b.GetBufferSize(),
++            };
++            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                VS: code(&vs),
++                PS: code(&ps),
++                SampleMask: u32::MAX,
++                RasterizerState: D3D12_RASTERIZER_DESC {
++                    FillMode: D3D12_FILL_MODE_SOLID,
++                    CullMode: D3D12_CULL_MODE_NONE,
++                    ..Default::default()
++                },
++                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++                NumRenderTargets: 1,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                ..Default::default()
++            };
++            desc.RTVFormats[0] = format;
++            desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
++            let pso = device.CreateGraphicsPipelineState(&desc)?;
++            Ok(Grader { root, pso, views: Vec::new() })
++        }
++    }
++
++    /// Records the pass from `frame` (in `PIXEL_SHADER_RESOURCE`, read as
++    /// `view`) onto `back` (in `RENDER_TARGET`). Each presenter list slot has
++    /// its own view, as the composer's.
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn record(
++        &mut self,
++        host: &Host,
++        slot: usize,
++        list: &ID3D12GraphicsCommandList,
++        frame: &ID3D12Resource,
++        (view, encode): (DXGI_FORMAT, bool),
++        back: &ID3D12Resource,
++        (width, height): (u32, u32),
++        g: &Grade,
++    ) -> windows::core::Result<()> {
++        while self.views.len() <= slot {
++            // SAFETY: plain creation.
++            let heap = unsafe {
++                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                    NumDescriptors: 1,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                    NodeMask: 0,
++                })?
++            };
++            self.views.push(heap);
++        }
++        let views = &self.views[slot];
++        let constants: [u32; 10] = [
++            g.sharpen.to_bits(),
++            g.brightness.to_bits(),
++            g.contrast.to_bits(),
++            g.saturation.to_bits(),
++            g.vibrance.to_bits(),
++            g.warmth.to_bits(),
++            g.gamma.max(0.1).to_bits(),
++            (if encode { 1.0f32 } else { 0.0 }).to_bits(),
++            width,
++            height,
++        ];
++        // SAFETY: an open list; the view is made in a slot no frame in flight
++        // reads; live resources.
++        unsafe {
++            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++                Format: view,
++                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
++                },
++            };
++            host.device.CreateShaderResourceView(Some(frame), Some(&desc), views.GetCPUDescriptorHandleForHeapStart());
++            let rtv = host.rtv(Some(back), None);
++            list.OMSetRenderTargets(1, Some(&rtv), false, None);
++            list.SetDescriptorHeaps(&[Some(views.clone())]);
++            list.SetGraphicsRootSignature(&self.root);
++            list.SetPipelineState(&self.pso);
++            list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
++            list.SetGraphicsRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
++            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            list.RSSetViewports(&[D3D12_VIEWPORT {
++                Width: width as f32,
++                Height: height as f32,
++                MaxDepth: 1.0,
++                ..Default::default()
++            }]);
++            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
++                left: 0,
++                top: 0,
++                right: width as i32,
++                bottom: height as i32,
++            }]);
++            list.DrawInstanced(3, 1, 0, 0);
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_pass_compiles() {
++        compile(s!("vs"), s!("vs_5_1")).unwrap();
++        compile(s!("ps"), s!("ps_5_1")).unwrap();
++    }
++
++    #[test]
++    fn srgb_frames_are_encoded_by_the_shader() {
++        let desc = |f: i32| D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Format: DXGI_FORMAT(f),
++            DepthOrArraySize: 1,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        assert_eq!(view(&desc(27)), Some((DXGI_FORMAT_R8G8B8A8_UNORM, false)));
++        assert_eq!(view(&desc(29)), Some((DXGI_FORMAT(29), true)));
++        assert_eq!(view(&desc(24)), Some((DXGI_FORMAT(24), false)));
++        assert_eq!(view(&desc(2)), None);
++    }
++}
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index eb214e2d..2dec9dcf 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -711,6 +711,16 @@ pub(crate) fn made_host() -> Option<&'static Host> {
+     HOST.get()?.as_ref()
+ }
+ 
++/// Whether the F3 stats panel is shown (the in-game menu's switch).
++pub(crate) fn panel_shown() -> bool {
++    panel::is_shown()
++}
++
++/// Shows or hides the F3 stats panel.
++pub(crate) fn set_panel_shown(on: bool) {
++    panel::set_shown(on);
++}
++
+ /// The host GPU, created on first use; `None` without one (a run then
+ /// behaves as before: nothing executes).
+ pub(crate) fn host() -> Option<&'static Host> {
+@@ -3208,6 +3218,9 @@ pub(crate) mod image_fence;
+ #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+ pub(crate) mod indirects;
+ pub mod node_test;
++mod menu;
++#[allow(dead_code)]
++mod menu_panel;
+ mod panel;
+ mod place;
+ pub(crate) mod rec;
+@@ -7010,6 +7023,11 @@ struct Presenter {
+     /// Composes a second presented plane over the first ([`crate::compose`]).
+     composer: Option<crate::compose::Composer>,
+     panel: panel::Panel,
++    /// The in-game menu's picture settings ([`crate::grade`]), made when first
++    /// asked for; `Err` once it failed.
++    grader: Option<Result<crate::grade::Grader, ()>>,
++    /// The in-game settings menu ([`crate::live`]).
++    menu: menu::Menu,
+     /// AMD frame generation's proxy swap chain, when on (`crate::framegen`).
+     #[cfg(feature = "diagnostics")]
+     framegen: Option<crate::framegen::Presentation>,
+@@ -7542,6 +7560,7 @@ impl Host {
+                 Ok(()) => {
+                     if p.format != format {
+                         p.composer = None;
++                        p.grader = None;
+                     }
+                     (p.width, p.height, p.format) = (width, height, format);
+                     tracing::info!(
+@@ -7683,6 +7702,61 @@ impl Host {
+             } else {
+                 false
+             };
++            // The in-game menu's picture settings, in place of the copy.
++            let composed = composed || {
++                let grade = crate::live::grade();
++                let view = crate::grade::view(&desc);
++                if grade.neutral() || view.is_none() || matches!(p.grader, Some(Err(()))) {
++                    false
++                } else {
++                    if p.grader.is_none() {
++                        p.grader = Some(crate::grade::Grader::new(self, format).map_err(|e| {
++                            tracing::warn!(error = %e, "picture settings: pass not made; they stay off");
++                        }));
++                    }
++                    match (&mut p.grader, view) {
++                        (Some(Ok(grader)), Some(view)) => {
++                            let mut pre = Vec::with_capacity(2);
++                            if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
++                                pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
++                            }
++                            pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
++                            list.ResourceBarrier(&pre);
++                            let made = grader.record(
++                                self,
++                                slot.map_or(0, |i| i + 1),
++                                list,
++                                texture,
++                                view,
++                                &back,
++                                (width, height),
++                                &grade,
++                            );
++                            let mut post = Vec::with_capacity(2);
++                            if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
++                                post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
++                            }
++                            if let Err(e) = made {
++                                // Nothing drawn: the back buffer goes on to the copy below.
++                                tracing::warn!(error = %e, "picture settings: pass not recorded; they stay off");
++                                p.grader = Some(Err(()));
++                                post.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT));
++                                list.ResourceBarrier(&post);
++                                false
++                            } else {
++                                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++                                if !ONCE.swap(true, Ordering::Relaxed) {
++                                    tracing::info!(?grade, view = view.0.0, encode = view.1, "picture settings: grading pass on");
++                                }
++                                post.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST));
++                                list.ResourceBarrier(&post);
++                                true
++                            }
++                        }
++                        _ => false,
++                    }
++                }
++            };
+             if !composed {
+                 let mut pre = Vec::with_capacity(2);
+                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+@@ -7735,6 +7809,7 @@ impl Host {
+                 fg.keep_hudless(&self.device, copy, &back, [width, height]);
+             }
+             p.panel.draw(self, copy, &back, (width, height), format);
++            p.menu.draw(self, copy, &back, (width, height), format);
+             #[cfg(not(feature = "diagnostics"))]
+             let _ = frame;
+             if composed {
+@@ -7852,7 +7927,10 @@ impl Host {
+                 .then(|| crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc))
+                 .flatten()
+             {
+-                Some((swap_chain, fg)) => (swap_chain, Some(fg)),
++                Some((swap_chain, fg)) => {
++                    crate::live::FRAME_GENERATION_RUNS.store(true, Ordering::Relaxed);
++                    (swap_chain, Some(fg))
++                }
+                 None => (
+                     factory
+                         .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)
+@@ -7879,6 +7957,8 @@ impl Host {
+                 meter: Meter::new(),
+                 composer: None,
+                 panel: panel::Panel::new(),
++                grader: None,
++                menu: menu::Menu::new(),
+                 #[cfg(feature = "diagnostics")]
+                 framegen,
+             })
+diff --git a/crates/victory-gpu/src/host/menu.rs b/crates/victory-gpu/src/host/menu.rs
+new file mode 100644
+index 00000000..e86d7906
+--- /dev/null
++++ b/crates/victory-gpu/src/host/menu.rs
+@@ -0,0 +1,157 @@
++//! The in-game settings menu on the picture ([`crate::live`] holds the
++//! settings and reads the keys). Painted on the CPU like the F3 panel, again
++//! only when something on it changed, and copied onto each frame while open.
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++
++use super::menu_panel::{self as panel, BG, BORDER, Buffers, Canvas, LABEL, MUTED, SEP, WHITE, YELLOW};
++use super::{Host, HostList, transition};
++use crate::live::{self, ITEMS, Item};
++
++/// The box's logical size (doubled at 4K, as the panel).
++const W: u32 = 452;
++const ROW: u32 = 22;
++const TOP: u32 = 46;
++const H: u32 = TOP + ROW * ITEMS.len() as u32 + 78;
++
++/// Highlight of the picked line.
++const PICK: [u8; 3] = [34, 52, 78];
++
++fn paint(cursor: usize) -> Canvas {
++    let mut c = Canvas::new(W, H, BG);
++    c.border(0, 0, W, H, BORDER);
++    c.text(16, 14, 2, LABEL, "GRAPHICS SETTINGS");
++    c.text(W - 16 - 3 * 12, 14, 2, SEP, "F10");
++    c.rect(12, TOP - 8, W - 24, 1, BORDER);
++    for (i, &item) in ITEMS.iter().enumerate() {
++        let y = TOP + i as u32 * ROW;
++        let picked = i == cursor;
++        if picked {
++            c.rect(8, y - 4, W - 16, ROW, PICK);
++            c.rect(8, y - 4, 3, ROW, YELLOW);
++        }
++        let colour = if picked { WHITE } else { MUTED };
++        c.text(20, y, 2, colour, live::label(item));
++        let value = live::value_text(item);
++        if value.is_empty() {
++            continue;
++        }
++        let shown = if picked && item != Item::Stats {
++            format!("< {value} >")
++        } else {
++            value
++        };
++        let right = W - 20;
++        let x = right.saturating_sub(shown.len() as u32 * 12);
++        c.text(x, y, 2, if picked { YELLOW } else { WHITE }, &shown);
++    }
++    let foot = TOP + ITEMS.len() as u32 * ROW + 6;
++    c.rect(12, foot, W - 24, 1, BORDER);
++    c.text(16, foot + 12, 2, SEP, "UP/DOWN PICK  LEFT/RIGHT SET");
++    c.text(16, foot + 32, 2, SEP, "A/ENTER ACT  B/ESC CLOSE");
++    let note = if live::any_pending() { YELLOW } else { SEP };
++    c.text(16, foot + 52, 2, note, "* = AFTER A RESTART");
++    c
++}
++
++/// The menu of a presenter.
++pub(super) struct Menu {
++    buffers: Option<Buffers>,
++    over: Option<Buffers>,
++    seen: u64,
++    over_seen: u64,
++    failed: bool,
++}
++
++impl Menu {
++    pub(super) fn new() -> Menu {
++        Menu { buffers: None, over: None, seen: 0, over_seen: 0, failed: false }
++    }
++
++    /// Records the copy of the menu (when open) onto `back`, a buffer of the
++    /// swap chain of that size and format in the state to be copied into.
++    pub(super) fn draw(
++        &mut self,
++        host: &Host,
++        list: &HostList,
++        back: &ID3D12Resource,
++        (width, height): (u32, u32),
++        format: DXGI_FORMAT,
++    ) {
++        let (open, cursor, version) = live::shown();
++        if !open || self.failed {
++            return;
++        }
++        #[cfg(feature = "diagnostics")]
++        let _ours = crate::replay::record::unrecorded();
++        let scale = panel::scale(height);
++        let at = ((width.saturating_sub(W * scale)) / 2, (height.saturating_sub(H * scale)) / 3);
++        let paint = || paint(cursor);
++        let mut changed = std::mem::replace(&mut self.seen, version) != version;
++        self.failed = !panel::onto(
++            &mut self.buffers,
++            &mut changed,
++            &paint,
++            (W, H),
++            at,
++            host,
++            list,
++            back,
++            (width, height),
++            format,
++        );
++        // With frame generation the title's UI layer covers every frame shown:
++        // the menu goes onto it too, as the panel does.
++        #[cfg(feature = "diagnostics")]
++        if let Some((layer, read)) = crate::framegen::ui_layer_ahead([width, height]) {
++            let mut changed = std::mem::replace(&mut self.over_seen, version) != version;
++            // SAFETY: an open list; the layer is live and in `read` between the lists that use it.
++            unsafe { list.list.ResourceBarrier(&[transition(&layer, read, D3D12_RESOURCE_STATE_COPY_DEST)]) };
++            let _ = panel::onto(
++                &mut self.over,
++                &mut changed,
++                &paint,
++                (W, H),
++                at,
++                host,
++                list,
++                &layer,
++                (width, height),
++                DXGI_FORMAT_R8G8B8A8_UNORM,
++            );
++            // SAFETY: as above.
++            unsafe { list.list.ResourceBarrier(&[transition(&layer, D3D12_RESOURCE_STATE_COPY_DEST, read)]) };
++            list.keep(&layer);
++        }
++        #[cfg(not(feature = "diagnostics"))]
++        let _ = (&mut self.over, self.over_seen, transition, DXGI_FORMAT_R8G8B8A8_UNORM);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn every_line_fits() {
++        for cursor in 0..ITEMS.len() {
++            let _ = paint(cursor);
++        }
++        for item in ITEMS {
++            // The longest value each line can show, picked and waiting for a restart.
++            let value = match item {
++                Item::Resolution => "< 3840X2160* >",
++                Item::Upscaler => "< FSR BALANCED* >",
++                Item::FrameGeneration => "< LSFG 4X* >",
++                Item::FpsLimit => "< 30 FPS* >",
++                Item::LowLatency => "< FRONT EDGE* >",
++                Item::TextureFiltering => "< 16X AF* >",
++                Item::Reset => "",
++                _ => "< +100 >",
++            };
++            let line = live::label(item).len() + 2 + value.len();
++            assert!(line as u32 * 12 + 40 <= W, "{item:?}");
++        }
++    }
++}
+diff --git a/crates/victory-gpu/src/host/menu_panel.rs b/crates/victory-gpu/src/host/menu_panel.rs
+new file mode 100644
+index 00000000..d9fb4496
+--- /dev/null
++++ b/crates/victory-gpu/src/host/menu_panel.rs
+@@ -0,0 +1,428 @@
++//! Drawing for the in-game settings menu: the CPU canvas, 5x7 font,
++//! colours and upload of the F3 panel of the anoyarou/VIctory-RDNA4-linux
++//! line (this tree's F3 panel draws on the card instead).
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::Duration;
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
++use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
++
++use super::{Host, HostList, transition};
++
++/// How often the overlay redraws its buffer.
++const EVERY: Duration = Duration::from_millis(250);
++
++/// Base 5x7 glyph bitmap size.
++pub(super) const GLYPH: (u32, u32) = (5, 7);
++
++/// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
++const BASE_W: u32 = 540;
++const BASE_H: u32 = 354;
++
++/// How many recent frames the live frame-time graph keeps.
++const HISTORY: usize = 172;
++
++/// The texts are put into one of these in turn: the card reads the others,
++/// at most a second old.
++const UPLOADS: usize = 4;
++
++// Palette (sRGB 0..255).
++pub(super) const BG: [u8; 3] = [18, 20, 25];
++pub(super) const BORDER: [u8; 3] = [56, 62, 74];
++const GRAPH_BG: [u8; 3] = [11, 13, 17];
++const GRAPH_GRID: [u8; 3] = [44, 48, 58];
++const GRAPH_FLOOR: [u8; 3] = [112, 62, 34];
++pub(super) const BAR_BG: [u8; 3] = [34, 38, 46];
++pub(super) const BAR_FILL_LO: [u8; 3] = [88, 212, 232];
++pub(super) const BAR_FILL_HI: [u8; 3] = [116, 178, 252];
++pub(super) const LABEL: [u8; 3] = [108, 178, 252];
++pub(super) const WHITE: [u8; 3] = [240, 243, 248];
++pub(super) const MUTED: [u8; 3] = [170, 178, 192];
++pub(super) const SEP: [u8; 3] = [96, 104, 118];
++pub(super) const GREEN: [u8; 3] = [138, 236, 72];
++pub(super) const YELLOW: [u8; 3] = [245, 208, 66];
++pub(super) const ORANGE: [u8; 3] = [246, 134, 54];
++pub(super) const RED: [u8; 3] = [242, 76, 66];
++
++fn asked() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
++}
++
++/// Whether it is shown now.
++fn shown() -> &'static AtomicBool {
++    static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
++    SHOWN.get_or_init(|| AtomicBool::new(asked()))
++}
++
++/// Whether the panel is shown now.
++pub(super) fn is_shown() -> bool {
++    shown().load(Ordering::Relaxed)
++}
++
++/// Shows or hides the panel (the in-game menu's switch; F3 does the same).
++pub(super) fn set_shown(on: bool) {
++    shown().store(on, Ordering::Relaxed);
++}
++
++/// F3 was pressed since the last call, with one of our windows in front.
++fn pressed() -> bool {
++    static DOWN: AtomicBool = AtomicBool::new(false);
++    // SAFETY: a plain query.
++    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
++    if DOWN.swap(down, Ordering::Relaxed) || !down {
++        return false;
++    }
++    let mut process = 0;
++    // SAFETY: plain queries; room for the answer.
++    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
++    process == std::process::id()
++}
++
++/// Seven rows of five dots, the leftmost the highest bit.
++#[rustfmt::skip]
++pub(super) const fn glyph(c: u8) -> [u8; 7] {
++    match c {
++        b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
++        b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
++        b'2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
++        b'3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
++        b'4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
++        b'5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
++        b'6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
++        b'7' => [0b11111, 0b00001, 0b00010, 0b00010, 0b00100, 0b00100, 0b00100],
++        b'8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
++        b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
++        b'A' => [0b00100, 0b01010, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001],
++        b'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
++        b'C' => [0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
++        b'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
++        b'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
++        b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
++        b'G' => [0b01111, 0b10000, 0b10000, 0b10011, 0b10001, 0b10001, 0b01111],
++        b'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
++        b'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
++        b'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
++        b'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
++        b'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
++        b'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
++        b'N' => [0b10001, 0b11001, 0b11001, 0b10101, 0b10011, 0b10011, 0b10001],
++        b'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
++        b'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
++        b'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
++        b'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
++        b'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
++        b'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
++        b'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
++        b'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
++        b'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
++        b'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
++        b'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
++        b'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
++        b'.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
++        b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
++        b'-' => [0, 0, 0, 0b11111, 0, 0, 0],
++        b'|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
++        b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
++        b':' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0],
++        b'+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
++        b'<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
++        b'>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
++        b'(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
++        b')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
++        b'*' => [0, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0],
++        b' ' => [0; 7],
++        _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
++    }
++}
++
++/// The box's size in pixels.
++#[cfg(test)]
++const fn size(scale: u32) -> (u32, u32) {
++    (BASE_W * scale, BASE_H * scale)
++}
++
++/// Integer scale for the swap-chain height: 1x up to 1440p, 2x at 4K.
++pub(super) fn scale(height: u32) -> u32 {
++    if height >= 1800 { 2 } else { 1 }
++}
++
++/// Bytes per pixel for a supported swap-chain format.
++pub(super) fn bpp(format: DXGI_FORMAT) -> Option<usize> {
++    match format {
++        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => Some(4),
++        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(8),
++        _ => None,
++    }
++}
++
++/// IEEE 754 binary16 encoding for a non-negative float in `[0, 1]`.
++fn f32_to_f16(v: f32) -> u16 {
++    let bits = v.to_bits();
++    let exp = ((bits >> 23) & 0xff) as i32 - 127;
++    let mant = bits & 0x7f_ffff;
++    if exp < -14 {
++        return 0;
++    }
++    let h_exp = ((exp + 15).clamp(0, 31) as u16) << 10;
++    let h_mant = (mant >> 13) as u16;
++    h_exp | h_mant
++}
++
++/// Encodes an RGB colour into `dst` (length == `bpp(format)`).
++fn encode(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
++    match format {
++        DXGI_FORMAT_R8G8B8A8_UNORM => dst[..4].copy_from_slice(&[r, g, b, 0xFF]),
++        DXGI_FORMAT_B8G8R8A8_UNORM => dst[..4].copy_from_slice(&[b, g, r, 0xFF]),
++        DXGI_FORMAT_R10G10B10A2_UNORM => {
++            let r10 = (u32::from(r) * 1023 / 255) & 0x3FF;
++            let g10 = (u32::from(g) * 1023 / 255) & 0x3FF;
++            let b10 = (u32::from(b) * 1023 / 255) & 0x3FF;
++            let word = r10 | (g10 << 10) | (b10 << 20) | (0x3 << 30);
++            dst[..4].copy_from_slice(&word.to_le_bytes());
++        }
++        DXGI_FORMAT_R16G16B16A16_FLOAT => {
++            let to_h = |c: u8| {
++                let s = f32::from(c) / 255.0;
++                // Linearize roughly for HDR/scRGB swap chains.
++                f32_to_f16(s * s)
++            };
++            dst[0..2].copy_from_slice(&to_h(r).to_le_bytes());
++            dst[2..4].copy_from_slice(&to_h(g).to_le_bytes());
++            dst[4..6].copy_from_slice(&to_h(b).to_le_bytes());
++            dst[6..8].copy_from_slice(&0x3C00u16.to_le_bytes());
++        }
++        _ => {}
++    }
++}
++
++/// Simple RGB software canvas in logical coordinates (`BASE_W x BASE_H`).
++pub(super) struct Canvas {
++    w: usize,
++    h: usize,
++    rgb: Vec<[u8; 3]>,
++}
++
++impl Canvas {
++    pub(super) fn new(w: u32, h: u32, fill: [u8; 3]) -> Canvas {
++        Canvas { w: w as usize, h: h as usize, rgb: vec![fill; (w * h) as usize] }
++    }
++
++    pub(super) fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
++        let x1 = (x + w).min(self.w as u32) as usize;
++        let y1 = (y + h).min(self.h as u32) as usize;
++        for yy in (y as usize).min(y1)..y1 {
++            self.rgb[yy * self.w + (x as usize).min(x1)..yy * self.w + x1].fill(color);
++        }
++    }
++
++    pub(super) fn border(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
++        if w == 0 || h == 0 {
++            return;
++        }
++        self.rect(x, y, w, 1, color);
++        self.rect(x, y + h - 1, w, 1, color);
++        self.rect(x, y, 1, h, color);
++        self.rect(x + w - 1, y, 1, h, color);
++    }
++
++    /// Draws `text` at `(x, y)` with integer glyph pixel size `px` (`2` => 10x14).
++    /// Returns the ending `x` coordinate.
++    pub(super) fn text(&mut self, mut x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
++        let step = (GLYPH.0 + 1) * px;
++        for ch in text.bytes() {
++            let bits = glyph(ch.to_ascii_uppercase());
++            for (row, &mask) in bits.iter().enumerate() {
++                if mask == 0 {
++                    continue;
++                }
++                for col in 0..GLYPH.0 {
++                    if (mask >> (GLYPH.0 - 1 - col)) & 1 != 0 {
++                        self.rect(x + col * px, y + row as u32 * px, px, px, color);
++                    }
++                }
++            }
++            x += step;
++        }
++        x
++    }
++
++    /// Draws `text` with `|` separators rendered in `SEP`.
++    fn text_sep(&mut self, mut x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
++        for (i, part) in text.split('|').enumerate() {
++            if i > 0 {
++                x = self.text(x, y, px, SEP, "|");
++            }
++            x = self.text(x, y, px, color, part);
++        }
++        x
++    }
++
++    /// Packs the logical canvas scaled by `scale` into swap-chain bytes.
++    pub(super) fn pack(&self, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
++        let bytes = bpp(format).unwrap_or(4);
++        let s = scale as usize;
++        let out_h = self.h * s;
++        let mut out = vec![0u8; pitch * out_h];
++        let mut enc = [0u8; 8];
++        for y in 0..self.h {
++            let top = (y * s) * pitch;
++            for x in 0..self.w {
++                encode(format, self.rgb[y * self.w + x], &mut enc[..bytes]);
++                for i in 0..s {
++                    let at = top + (x * s + i) * bytes;
++                    out[at..at + bytes].copy_from_slice(&enc[..bytes]);
++                }
++            }
++            for i in 1..s {
++                out.copy_within(top..top + pitch, top + i * pitch);
++            }
++        }
++        out
++    }
++}
++
++pub(super) struct Buffers {
++    format: DXGI_FORMAT,
++    scale: u32,
++    /// The box's logical size.
++    base: (u32, u32),
++    pitch: u32,
++    uploads: Vec<(ID3D12Resource, *mut u8)>,
++    card: ID3D12Resource,
++    /// The upload written last.
++    turn: usize,
++    /// It is not in the card's buffer yet.
++    fresh: bool,
++    /// `card` has already been copied into once and now sits in `COPY_SOURCE`.
++    uploaded: bool,
++}
++
++// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
++unsafe impl Send for Buffers {}
++
++impl Buffers {
++    fn new(host: &Host, format: DXGI_FORMAT, scale: u32, base: (u32, u32)) -> Option<Buffers> {
++        let (width, height) = (base.0 * scale, base.1 * scale);
++        let pitch = (width * bpp(format)? as u32).next_multiple_of(256);
++        let bytes = u64::from(pitch) * u64::from(height);
++        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
++        let heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_DEFAULT,
++            ..Default::default()
++        };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: bytes,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let mut card: Option<ID3D12Resource> = None;
++        // SAFETY: plain creation of a buffer.
++        unsafe {
++            host.device
++                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
++                .ok()?;
++        }
++        Some(Buffers { format, scale, base, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
++    }
++
++    fn write(&mut self, canvas: &Canvas) {
++        let picture = canvas.pack(self.scale, self.format, self.pitch as usize);
++        self.turn = (self.turn + 1) % UPLOADS;
++        // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
++        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
++        self.fresh = true;
++    }
++}
++
++/// Paints the canvas when `changed` and copies it onto `target` at `at`.
++#[allow(clippy::too_many_arguments)]
++pub(super) fn onto(
++    buffers_slot: &mut Option<Buffers>,
++    changed: &mut bool,
++    paint: &dyn Fn() -> Canvas,
++    base: (u32, u32),
++    at: (u32, u32),
++    host: &Host,
++    list: &HostList,
++    back: &ID3D12Resource,
++    (width, height): (u32, u32),
++    format: DXGI_FORMAT,
++) -> bool {
++        let scale = scale(height);
++        if buffers_slot.as_ref().is_none_or(|b| (b.format, b.scale, b.base) != (format, scale, base)) {
++            // (What the card may still read stays: a picture's size changes once or twice in a run.)
++            std::mem::forget(buffers_slot.take());
++            *buffers_slot = Buffers::new(host, format, scale, base);
++            *changed = true;
++        }
++        let Some(buffers) = buffers_slot.as_mut() else { return false };
++        if std::mem::take(changed) {
++            buffers.write(&paint());
++        }
++        let (w, h) = (base.0 * scale, base.1 * scale);
++        if at.0 >= width || at.1 >= height {
++            return true;
++        }
++        let list = &list.list;
++        // SAFETY: an open list and live resources; the box lies within both.
++        unsafe {
++            if std::mem::take(&mut buffers.fresh) {
++                if buffers.uploaded {
++                    list.ResourceBarrier(&[transition(
++                        &buffers.card,
++                        D3D12_RESOURCE_STATE_COPY_SOURCE,
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                    )]);
++                }
++                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
++                list.ResourceBarrier(&[transition(
++                    &buffers.card,
++                    D3D12_RESOURCE_STATE_COPY_DEST,
++                    D3D12_RESOURCE_STATE_COPY_SOURCE,
++                )]);
++                buffers.uploaded = true;
++            }
++            let from = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(&buffers.card),
++                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                        Offset: 0,
++                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                            Format: format,
++                            Width: w,
++                            Height: h,
++                            Depth: 1,
++                            RowPitch: buffers.pitch,
++                        },
++                    },
++                },
++            };
++            let to = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(back),
++                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++            };
++            let part = D3D12_BOX {
++                left: 0,
++                top: 0,
++                front: 0,
++                right: w.min(width - at.0),
++                bottom: h.min(height - at.1),
++                back: 1,
++            };
++            list.CopyTextureRegion(&to, at.0, at.1, 0, &from, Some(&part));
++        }
++    true
++}
++
+diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
+index 838e2ad4..bdc0324c 100644
+--- a/crates/victory-gpu/src/host/panel.rs
++++ b/crates/victory-gpu/src/host/panel.rs
+@@ -173,6 +173,22 @@ fn last_visible_cell() -> &'static AtomicU8 {
+     })
+ }
+ 
++/// Whether the panel is shown now (the in-game menu's "Stats" line).
++pub(super) fn is_shown() -> bool {
++    mode_cell().load(Ordering::Relaxed) != MODE_HIDDEN
++}
++
++/// Shows or hides the panel, as F3 does.
++pub(super) fn set_shown(on: bool) {
++    let cur = mode_cell().load(Ordering::Relaxed);
++    if on && cur == MODE_HIDDEN {
++        mode_cell().store(last_visible_cell().load(Ordering::Relaxed), Ordering::Relaxed);
++    } else if !on && cur != MODE_HIDDEN {
++        last_visible_cell().store(cur, Ordering::Relaxed);
++        mode_cell().store(MODE_HIDDEN, Ordering::Relaxed);
++    }
++}
++
+ /// `CORNER_RIGHT | CORNER_BOTTOM` bits; 0 is top-left.
+ static CORNER: AtomicU8 = AtomicU8::new(0);
+ 
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 2cba2920..f4223146 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -19,10 +19,15 @@
+ mod ambient;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod book;
++#[cfg(windows)]
++mod antilag;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod capture;
+ #[cfg(windows)]
+ mod compose;
++#[cfg(windows)]
++mod grade;
++pub mod live;
+ pub mod console;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod copystat;
+diff --git a/crates/victory-gpu/src/live.rs b/crates/victory-gpu/src/live.rs
+new file mode 100644
+index 00000000..0f34357b
+--- /dev/null
++++ b/crates/victory-gpu/src/live.rs
+@@ -0,0 +1,768 @@
++//! Settings that change while the title runs, and the in-game menu that
++//! changes them (F10, or View + Menu on a pad, opens and closes it).
++//!
++//! While the menu is open the title sees no input: the arrows / D-pad /
++//! left stick pick and change, Enter / A acts, Backspace / B / Esc closes.
++//! The picture settings act in the present's grading pass ([`crate::grade`]),
++//! the FSR sharpness in the title's upscale dispatch (`victory-hle`'s
++//! `fidelityfx`), frame generation in `framegen`, the stats overlay is the
++//! F3 panel. They are kept in `<VICTORY_DATA_DIR>\live-settings.txt` and
++//! read back at the next start.
++//!
++//! Resolution, upscaler, frame generation, the FPS limit, low latency and texture filtering are in the same file, which the
++//! launcher (and its start window) reads and writes too: what the menu picks
++//! there is used at the next start, except FSR frame generation, which goes
++//! on and off at once when the run started with it. A line whose choice waits
++//! for a restart is marked `*`.
++
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++/// GameInput pad buttons, as `victory-hle`'s `gameinput` has them.
++pub const BUTTON_MENU: u32 = 0x1;
++pub const BUTTON_VIEW: u32 = 0x2;
++pub const BUTTON_A: u32 = 0x4;
++pub const BUTTON_B: u32 = 0x8;
++pub const BUTTON_UP: u32 = 0x40;
++pub const BUTTON_DOWN: u32 = 0x80;
++pub const BUTTON_LEFT: u32 = 0x100;
++pub const BUTTON_RIGHT: u32 = 0x200;
++
++/// One menu line.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Item {
++    Resolution,
++    Upscaler,
++    FrameGeneration,
++    FpsLimit,
++    LowLatency,
++    TextureFiltering,
++    Sharpen,
++    Brightness,
++    Contrast,
++    Saturation,
++    Vibrance,
++    Warmth,
++    Gamma,
++    FsrSharpness,
++    Stats,
++    Reset,
++}
++
++pub(crate) const ITEMS: [Item; 16] = [
++    Item::Resolution,
++    Item::Upscaler,
++    Item::FrameGeneration,
++    Item::FpsLimit,
++    Item::LowLatency,
++    Item::TextureFiltering,
++    Item::Sharpen,
++    Item::Brightness,
++    Item::Contrast,
++    Item::Saturation,
++    Item::Vibrance,
++    Item::Warmth,
++    Item::Gamma,
++    Item::FsrSharpness,
++    Item::Stats,
++    Item::Reset,
++];
++
++/// A stored setting: its file key, range, step and default.
++struct Spec {
++    key: &'static str,
++    min: i32,
++    max: i32,
++    step: i32,
++    default: i32,
++}
++
++/// The stored number settings, in [`ITEMS`] order (the choices are in
++/// [`CHOICES`]; Stats and Reset store nothing).
++const SPECS: [Spec; 8] = [
++    Spec { key: "sharpen", min: 0, max: 100, step: 5, default: 0 },
++    Spec { key: "brightness", min: -50, max: 50, step: 2, default: 0 },
++    Spec { key: "contrast", min: -50, max: 50, step: 2, default: 0 },
++    Spec { key: "saturation", min: -100, max: 100, step: 5, default: 0 },
++    Spec { key: "vibrance", min: 0, max: 100, step: 5, default: 0 },
++    Spec { key: "warmth", min: -50, max: 50, step: 5, default: 0 },
++    Spec { key: "gamma", min: 70, max: 130, step: 2, default: 100 },
++    // -5: the title's own sharpening; 0: none; 5..100: ours, in percent.
++    Spec { key: "fsr_sharpness", min: -5, max: 100, step: 5, default: -5 },
++];
++
++const fn stored(item: Item) -> Option<usize> {
++    match item {
++        Item::Sharpen => Some(0),
++        Item::Brightness => Some(1),
++        Item::Contrast => Some(2),
++        Item::Saturation => Some(3),
++        Item::Vibrance => Some(4),
++        Item::Warmth => Some(5),
++        Item::Gamma => Some(6),
++        Item::FsrSharpness => Some(7),
++        Item::Resolution | Item::Upscaler | Item::FrameGeneration | Item::FpsLimit | Item::LowLatency | Item::TextureFiltering | Item::Stats | Item::Reset => None,
++    }
++}
++
++static VALUES: [AtomicI32; 8] = [const { AtomicI32::new(i32::MIN) }; 8];
++
++/// Bumped whenever something the menu shows changes, so it is painted again.
++static VERSION: AtomicU64 = AtomicU64::new(1);
++
++fn get(index: usize) -> i32 {
++    loaded();
++    VALUES[index].load(Relaxed)
++}
++
++fn set(index: usize, value: i32) {
++    let s = &SPECS[index];
++    VALUES[index].store(value.clamp(s.min, s.max), Relaxed);
++    VERSION.fetch_add(1, Relaxed);
++}
++
++// --- the choices used at start (resolution, upscaler, frame generation, FPS limit) ---------------------
++
++/// A choice line: its file key and its options as (file value, shown).
++struct ChoiceSpec {
++    key: &'static str,
++    options: &'static [(&'static str, &'static str)],
++    default: &'static str,
++}
++
++const RESOLUTION: usize = 0;
++const UPSCALER: usize = 1;
++const FRAME_GEN: usize = 2;
++const FPS_LIMIT: usize = 3;
++const LOW_LATENCY: usize = 4;
++const TEXTURE_FILTERING: usize = 5;
++const N_CHOICES: usize = 6;
++
++const CHOICES: [ChoiceSpec; N_CHOICES] = [
++    ChoiceSpec {
++        key: "resolution",
++        options: &[
++            ("1280x720", "1280X720"),
++            ("1600x900", "1600X900"),
++            ("1920x1080", "1920X1080"),
++            ("2560x1440", "2560X1440"),
++            ("3440x1440", "3440X1440"),
++            ("3840x2160", "3840X2160"),
++        ],
++        default: "2560x1440",
++    },
++    ChoiceSpec {
++        key: "upscaler",
++        options: &[
++            ("quality", "FSR QUALITY"),
++            ("balanced", "FSR BALANCED"),
++            ("performance", "FSR PERF."),
++            ("off", "OFF"),
++        ],
++        default: "quality",
++    },
++    ChoiceSpec {
++        key: "frame_gen",
++        options: &[
++            ("off", "OFF"),
++            ("fsr", "FSR"),
++            ("lsfg2", "LSFG 2X"),
++            ("lsfg3", "LSFG 3X"),
++            ("lsfg4", "LSFG 4X"),
++        ],
++        default: "off",
++    },
++    // The launcher's --fps-limit: VICTORY_FRAME_INTERVAL_MS (our frame clock, and the title's
++    // own rate patched to match at load, so it can only change at the next start).
++    ChoiceSpec {
++        key: "fps_limit",
++        options: &[("off", "OFF"), ("30", "30 FPS"), ("20", "20 FPS")],
++        default: "30",
++    },
++    // The launcher's --low-latency: VICTORY_ANTI_LAG (AMD Anti-Lag, crate::antilag) and
++    // VICTORY_FRONT_EDGE (front-edge sync, crate::frame); read at start.
++    ChoiceSpec {
++        key: "low_latency",
++        options: &[("off", "OFF"), ("antilag", "ANTI-LAG"), ("frontedge", "FRONT EDGE"), ("both", "BOTH")],
++        default: "off",
++    },
++    // The launcher's --aniso: VICTORY_ANISO (crate::sampler::forced_aniso); read at start.
++    ChoiceSpec {
++        key: "texture_filtering",
++        options: &[("game", "GAME"), ("4", "4X AF"), ("8", "8X AF"), ("16", "16X AF")],
++        default: "16",
++    },
++];
++
++const fn choice(item: Item) -> Option<usize> {
++    match item {
++        Item::Resolution => Some(RESOLUTION),
++        Item::Upscaler => Some(UPSCALER),
++        Item::FrameGeneration => Some(FRAME_GEN),
++        Item::FpsLimit => Some(FPS_LIMIT),
++        Item::LowLatency => Some(LOW_LATENCY),
++        Item::TextureFiltering => Some(TEXTURE_FILTERING),
++        _ => None,
++    }
++}
++
++/// A choice's options (file values; a custom resolution from the file is
++/// one more, in size order), the one picked, and the one this run uses.
++#[derive(Clone, Debug, PartialEq)]
++struct Choice {
++    options: Vec<String>,
++    now: usize,
++    started: usize,
++}
++
++impl Choice {
++    fn new(spec: &ChoiceSpec, now: &str, started: &str) -> Choice {
++        let mut options: Vec<String> = spec.options.iter().map(|o| o.0.to_string()).collect();
++        for extra in [now, started] {
++            if !options.iter().any(|o| o == extra) && resolution_size(extra).is_some() {
++                options.push(extra.to_string());
++            }
++        }
++        if spec.key == "resolution" {
++            options.sort_by_key(|o| resolution_size(o).map(|(w, h)| (w * h, w)));
++        }
++        let at = |v: &str| {
++            options.iter().position(|o| o == v)
++                .or_else(|| options.iter().position(|o| o == spec.default))
++                .unwrap_or(0)
++        };
++        Choice { now: at(now), started: at(started), options }
++    }
++
++    fn now(&self) -> &str {
++        &self.options[self.now]
++    }
++
++    fn started(&self) -> &str {
++        &self.options[self.started]
++    }
++}
++
++fn resolution_size(text: &str) -> Option<(u32, u32)> {
++    let (w, h) = text.split_once('x')?;
++    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
++    (w >= 320 && h >= 200 && w <= 16384 && h <= 16384).then_some((w, h))
++}
++
++static PICKS: Mutex<Vec<Choice>> = Mutex::new(Vec::new());
++
++/// Whether FSR frame generation generates frames (kept apart from [`PICKS`]
++/// for the per-frame look).
++static FSR_FRAME_GENERATION: AtomicBool = AtomicBool::new(true);
++
++fn picks() -> std::sync::MutexGuard<'static, Vec<Choice>> {
++    loaded();
++    PICKS.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// What this run started with, from the launcher's environment.
++fn started_choices() -> [String; N_CHOICES] {
++    let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase());
++    let resolution = var("VICTORY_OUTPUT").filter(|v| resolution_size(v).is_some())
++        .unwrap_or_else(|| CHOICES[RESOLUTION].default.into());
++    let upscaler = match var("VICTORY_FSR_4K").as_deref() {
++        None | Some("0") | Some("") => "off".to_string(),
++        Some(v) => v.to_string(),
++    };
++    let lsfg = var("LSFGVK_PROFILE")
++        .filter(|_| std::env::var_os("DISABLE_LSFGVK").is_none())
++        .and_then(|p| ["2", "3", "4"].into_iter().find(|n| p.contains(&format!("{n}x"))));
++    let frame_gen = if var("VICTORY_FIDELITYFX_FRAMEGEN").as_deref() == Some("1") {
++        "fsr".to_string()
++    } else if let Some(n) = lsfg {
++        format!("lsfg{n}")
++    } else {
++        "off".to_string()
++    };
++    let fps_limit = match var("VICTORY_FRAME_INTERVAL_MS").and_then(|v| v.parse::<f64>().ok()) {
++        Some(ms) if (ms - 33.333).abs() < 0.5 => "30".to_string(),
++        Some(ms) if (ms - 50.0).abs() < 0.5 => "20".to_string(),
++        Some(ms) if ms > 0.0 => format!("{}", (1000.0 / ms).round() as u32),
++        _ => "off".to_string(),
++    };
++    let on = |name: &str| var(name).as_deref() == Some("1");
++    let low_latency = match (on("VICTORY_ANTI_LAG"), on("VICTORY_FRONT_EDGE")) {
++        (true, true) => "both",
++        (true, false) => "antilag",
++        (false, true) => "frontedge",
++        (false, false) => "off",
++    }
++    .to_string();
++    let texture_filtering = match var("VICTORY_ANISO").and_then(|v| v.parse::<u32>().ok()) {
++        Some(n @ (4 | 8 | 16)) => n.to_string(),
++        _ => "game".to_string(),
++    };
++    [resolution, upscaler, frame_gen, fps_limit, low_latency, texture_filtering]
++}
++
++/// Whether a choice waits for a restart.
++fn pending(index: usize, c: &Choice) -> bool {
++    if index == FRAME_GEN && c.started() == "fsr" && FRAME_GENERATION_RUNS.load(Relaxed) {
++        // FSR frame generation runs: off and on are at once; LSFG needs a restart.
++        return c.now().starts_with("lsfg");
++    }
++    c.now != c.started
++}
++
++/// Whether a choice line waits for a restart (the menu notes it).
++pub(crate) fn any_pending() -> bool {
++    picks().iter().enumerate().any(|(i, c)| pending(i, c))
++}
++
++/// The grading pass's constants: whether it is needed, and its numbers.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Grade {
++    pub sharpen: f32,
++    pub brightness: f32,
++    pub contrast: f32,
++    pub saturation: f32,
++    pub vibrance: f32,
++    pub warmth: f32,
++    pub gamma: f32,
++}
++
++impl Grade {
++    pub(crate) fn neutral(&self) -> bool {
++        *self
++            == Grade {
++                sharpen: 0.0,
++                brightness: 0.0,
++                contrast: 0.0,
++                saturation: 0.0,
++                vibrance: 0.0,
++                warmth: 0.0,
++                gamma: 1.0,
++            }
++    }
++}
++
++pub(crate) fn grade() -> Grade {
++    let pct = |i| get(i) as f32 / 100.0;
++    Grade {
++        sharpen: pct(0),
++        brightness: pct(1) * 0.5,
++        contrast: pct(2),
++        saturation: pct(3),
++        vibrance: pct(4),
++        warmth: pct(5),
++        gamma: pct(6),
++    }
++}
++
++/// The FSR upscale's sharpening: `None` leaves the title's; `Some(None)`
++/// turns it off; `Some(Some(s))` uses sharpness `s` (0..1).
++pub fn fsr_sharpness() -> Option<Option<f32>> {
++    match get(7) {
++        v if v < 0 => None,
++        0 => Some(None),
++        v => Some(Some(v as f32 / 100.0)),
++    }
++}
++
++/// Whether frame generation (when the run has it) generates frames.
++pub(crate) fn frame_generation() -> bool {
++    loaded();
++    FSR_FRAME_GENERATION.load(Relaxed)
++}
++
++/// Whether this run started frame generation (set by `framegen`).
++pub(crate) static FRAME_GENERATION_RUNS: AtomicBool = AtomicBool::new(false);
++
++// --- the file -------------------------------------------------------------------------------
++
++fn path() -> Option<std::path::PathBuf> {
++    let dir = std::env::var_os("VICTORY_DATA_DIR")?;
++    Some(std::path::PathBuf::from(dir).join("live-settings.txt"))
++}
++
++fn parse(text: &str) -> ([i32; 8], [Option<String>; N_CHOICES]) {
++    let mut values = SPECS.each_ref().map(|s| s.default);
++    let mut choices: [Option<String>; N_CHOICES] = Default::default();
++    for line in text.lines() {
++        let Some((key, value)) = line.split_once('=') else { continue };
++        let (key, value) = (key.trim(), value.trim());
++        if let Some(i) = SPECS.iter().position(|s| s.key == key)
++            && let Ok(v) = value.parse::<i32>()
++        {
++            values[i] = v.clamp(SPECS[i].min, SPECS[i].max);
++        }
++        if let Some(i) = CHOICES.iter().position(|c| c.key == key) {
++            let value = value.to_ascii_lowercase();
++            let known = CHOICES[i].options.iter().any(|o| o.0 == value)
++                || i == RESOLUTION && resolution_size(&value).is_some();
++            if known {
++                choices[i] = Some(value);
++            }
++        }
++    }
++    (values, choices)
++}
++
++fn text(values: &[i32; 8], choices: &[&str]) -> String {
++    let mut out = String::from(
++        "# VIctory in-game settings (F10). Edited by the menu and the launcher; read at start.\n",
++    );
++    for (c, v) in CHOICES.iter().zip(choices) {
++        out.push_str(&format!("{}={v}\n", c.key));
++    }
++    for (s, v) in SPECS.iter().zip(values) {
++        out.push_str(&format!("{}={v}\n", s.key));
++    }
++    out
++}
++
++/// Reads the file once, the first time a value is asked for.
++fn loaded() {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        let file = path().and_then(|p| std::fs::read_to_string(p).ok());
++        let (values, chosen) = parse(file.as_deref().unwrap_or(""));
++        for (slot, v) in VALUES.iter().zip(values) {
++            slot.store(v, Relaxed);
++        }
++        let started = started_choices();
++        let mut picks: Vec<Choice> = (0..N_CHOICES)
++            .map(|i| Choice::new(&CHOICES[i], chosen[i].as_deref().unwrap_or(&started[i]), &started[i]))
++            .collect();
++        // A run started with FSR frame generation shows it on, whatever the file says.
++        if picks[FRAME_GEN].started() == "fsr" {
++            let fg = &mut picks[FRAME_GEN];
++            fg.now = fg.started;
++        }
++        FSR_FRAME_GENERATION.store(picks[FRAME_GEN].now() == "fsr", Relaxed);
++        let now: Vec<&str> = picks.iter().map(Choice::now).collect();
++        tracing::info!(settings = %text(&values, &now).lines().skip(1).collect::<Vec<_>>().join(" "),
++            started = %started.join(" "), file = file.is_some(), "in-game settings read");
++        drop(now);
++        *PICKS.lock().unwrap_or_else(|e| e.into_inner()) = picks;
++    });
++}
++
++fn save() {
++    let values: [i32; 8] = std::array::from_fn(get);
++    let text = {
++        let picks = picks();
++        text(&values, &picks.iter().map(Choice::now).collect::<Vec<_>>())
++    };
++    let Some(path) = path() else { return };
++    if let Err(e) = std::fs::write(&path, text) {
++        tracing::warn!(error = %e, path = %path.display(), "in-game settings not saved");
++    }
++}
++
++// --- the menu -------------------------------------------------------------------------------
++
++/// What it takes for a held direction to repeat, and then how often.
++const REPEAT_AFTER: Duration = Duration::from_millis(380);
++const REPEAT_EVERY: Duration = Duration::from_millis(70);
++
++struct Menu {
++    open: bool,
++    cursor: usize,
++    /// The buttons held at the last look (stick pushes counted as D-pad).
++    held: u32,
++    /// The direction being held, since when, and when it last acted.
++    repeat: Option<(u32, Instant, Instant)>,
++    /// The title gets nothing until every button is up again (after closing).
++    swallow: bool,
++    toggle_key: bool,
++    changed: bool,
++}
++
++static MENU: Mutex<Menu> = Mutex::new(Menu {
++    open: false,
++    cursor: 0,
++    held: 0,
++    repeat: None,
++    swallow: false,
++    toggle_key: false,
++    changed: false,
++});
++
++fn menu() -> std::sync::MutexGuard<'static, Menu> {
++    MENU.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// What the menu shows: whether it is open, the picked line, and a number
++/// that changes with anything shown.
++pub(crate) fn shown() -> (bool, usize, u64) {
++    let m = menu();
++    (m.open, m.cursor, VERSION.load(Relaxed))
++}
++
++/// A line's value as shown.
++pub(crate) fn value_text(item: Item) -> String {
++    let signed = |v: i32| if v > 0 { format!("+{v}") } else { v.to_string() };
++    let on_off = |on: bool| if on { "ON" } else { "OFF" }.to_string();
++    match item {
++        Item::Sharpen | Item::Vibrance => format!("{}%", get(stored(item).unwrap())),
++        Item::Brightness | Item::Contrast | Item::Saturation | Item::Warmth => signed(get(stored(item).unwrap())),
++        Item::Gamma => format!("{:.2}", get(6) as f32 / 100.0),
++        Item::FsrSharpness => match get(7) {
++            v if v < 0 => "GAME".into(),
++            0 => "OFF".into(),
++            v => format!("{v}%"),
++        },
++        Item::Resolution | Item::Upscaler | Item::FrameGeneration | Item::FpsLimit | Item::LowLatency | Item::TextureFiltering => {
++            let i = choice(item).unwrap();
++            let picks = picks();
++            let c = &picks[i];
++            let now = c.now();
++            let mut shown = CHOICES[i].options.iter().find(|o| o.0 == now)
++                .map_or_else(|| now.to_ascii_uppercase(), |o| o.1.to_string());
++            if pending(i, c) {
++                shown.push('*');
++            }
++            shown
++        }
++        Item::Stats => on_off(panel_shown()),
++        Item::Reset => String::new(),
++    }
++}
++
++pub(crate) fn label(item: Item) -> &'static str {
++    match item {
++        Item::Sharpen => "SHARPEN",
++        Item::Brightness => "BRIGHTNESS",
++        Item::Contrast => "CONTRAST",
++        Item::Saturation => "SATURATION",
++        Item::Vibrance => "VIBRANCE",
++        Item::Warmth => "WARMTH",
++        Item::Gamma => "GAMMA",
++        Item::FsrSharpness => "FSR SHARPNESS",
++        Item::Resolution => "RESOLUTION",
++        Item::Upscaler => "UPSCALER",
++        Item::FrameGeneration => "FRAME GENERATION",
++        Item::FpsLimit => "FPS LIMIT",
++        Item::LowLatency => "LOW LATENCY",
++        Item::TextureFiltering => "TEXTURE FILTERING",
++        Item::Stats => "STATS OVERLAY",
++        Item::Reset => "RESET TO DEFAULTS",
++    }
++}
++
++/// `by` steps on a line (`0`: act, as Enter / A).
++fn change(item: Item, by: i32) -> bool {
++    match (item, stored(item)) {
++        (Item::Resolution | Item::Upscaler | Item::FrameGeneration | Item::FpsLimit | Item::LowLatency | Item::TextureFiltering, _) => {
++            let i = choice(item).unwrap();
++            let mut picks = picks();
++            let c = &mut picks[i];
++            let n = c.options.len();
++            // Left/right stop at the ends; A / Enter goes round.
++            let next = match by {
++                0 => (c.now + 1) % n,
++                by if by < 0 => c.now.saturating_sub(1),
++                _ => (c.now + 1).min(n - 1),
++            };
++            let moved = next != c.now;
++            c.now = next;
++            if i == FRAME_GEN {
++                FSR_FRAME_GENERATION.store(c.now() == "fsr", Relaxed);
++            }
++            if moved {
++                tracing::info!(setting = CHOICES[i].key, value = c.now(), pending = pending(i, c),
++                    "in-game setting changed");
++            }
++            VERSION.fetch_add(1, Relaxed);
++            moved
++        }
++        (Item::Reset, _) => {
++            if by != 0 {
++                return false;
++            }
++            for (i, s) in SPECS.iter().enumerate() {
++                set(i, s.default);
++            }
++            true
++        }
++        (Item::Stats, _) => {
++            set_panel_shown(!panel_shown());
++            VERSION.fetch_add(1, Relaxed);
++            false
++        }
++        (_, Some(i)) => {
++            let s = &SPECS[i];
++            let next = (get(i) + by * s.step).clamp(s.min, s.max);
++            let moved = next != get(i);
++            set(i, next);
++            moved
++        }
++        (_, None) => false,
++    }
++}
++
++/// The input of every pad and the keyboard's stand-in pad, merged (`buttons`
++/// GameInput bits, `left` the left stick), from the input poll. True: the
++/// menu is open (or just closed), and the title is to see no input.
++pub fn input(buttons: u32, left: [f32; 2]) -> bool {
++    let key = toggle_key();
++    let mut m = menu();
++    let mut held = buttons;
++    if left[1] > 0.6 {
++        held |= BUTTON_UP;
++    }
++    if left[1] < -0.6 {
++        held |= BUTTON_DOWN;
++    }
++    if left[0] < -0.6 {
++        held |= BUTTON_LEFT;
++    }
++    if left[0] > 0.6 {
++        held |= BUTTON_RIGHT;
++    }
++    let pressed = held & !m.held;
++    m.held = held;
++    let key_pressed = key && !m.toggle_key;
++    m.toggle_key = key;
++    let combo = BUTTON_VIEW | BUTTON_MENU;
++    let combo_pressed = held & combo == combo && pressed & combo != 0;
++
++    if !m.open {
++        if key_pressed || combo_pressed {
++            m.open = true;
++            m.swallow = true;
++            m.repeat = None;
++            VERSION.fetch_add(1, Relaxed);
++            tracing::info!("in-game settings menu opened");
++            return true;
++        }
++        if m.swallow && held != 0 {
++            return true;
++        }
++        m.swallow = false;
++        return false;
++    }
++
++    if key_pressed || combo_pressed || pressed & (BUTTON_B | BUTTON_MENU) != 0 && held & combo != combo {
++        m.open = false;
++        m.swallow = true;
++        VERSION.fetch_add(1, Relaxed);
++        if std::mem::take(&mut m.changed) {
++            drop(m);
++            save();
++        }
++        tracing::info!("in-game settings menu closed");
++        return true;
++    }
++
++    let now = Instant::now();
++    let directions = BUTTON_UP | BUTTON_DOWN | BUTTON_LEFT | BUTTON_RIGHT;
++    let mut act = pressed & (directions | BUTTON_A);
++    let dir = held & directions;
++    match m.repeat {
++        Some((d, since, last)) if d == dir && dir != 0 => {
++            if now - since >= REPEAT_AFTER && now - last >= REPEAT_EVERY {
++                act |= dir;
++                m.repeat = Some((d, since, now));
++            }
++        }
++        _ => m.repeat = (dir != 0).then_some((dir, now, now)),
++    }
++    let n = ITEMS.len();
++    if act & BUTTON_UP != 0 {
++        m.cursor = (m.cursor + n - 1) % n;
++        VERSION.fetch_add(1, Relaxed);
++    }
++    if act & BUTTON_DOWN != 0 {
++        m.cursor = (m.cursor + 1) % n;
++        VERSION.fetch_add(1, Relaxed);
++    }
++    let item = ITEMS[m.cursor];
++    let mut changed = false;
++    if act & BUTTON_LEFT != 0 {
++        changed |= change(item, -1);
++    }
++    if act & BUTTON_RIGHT != 0 {
++        changed |= change(item, 1);
++    }
++    if act & BUTTON_A != 0 {
++        changed |= match item {
++            Item::Reset | Item::Stats | Item::Resolution | Item::Upscaler | Item::FrameGeneration | Item::FpsLimit | Item::LowLatency | Item::TextureFiltering => {
++                change(item, 0)
++            }
++            _ => false,
++        };
++    }
++    m.changed |= changed;
++    true
++}
++
++fn panel_shown() -> bool {
++    #[cfg(windows)]
++    return crate::host::panel_shown();
++    #[cfg(not(windows))]
++    false
++}
++
++fn set_panel_shown(_on: bool) {
++    #[cfg(windows)]
++    crate::host::set_panel_shown(_on);
++}
++
++/// F10 is down, with one of our windows in front.
++#[cfg(windows)]
++fn toggle_key() -> bool {
++    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F10};
++    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
++    // SAFETY: a plain query.
++    if unsafe { GetAsyncKeyState(i32::from(VK_F10)) } >= 0 {
++        return false;
++    }
++    let mut process = 0;
++    // SAFETY: plain queries; room for the answer.
++    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
++    process == std::process::id()
++}
++
++#[cfg(not(windows))]
++fn toggle_key() -> bool {
++    false
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_file_round_trips_and_clamps() {
++        let mut values = SPECS.each_ref().map(|s| s.default);
++        values[0] = 35;
++        values[6] = 90;
++        values[7] = 0;
++        let (back, choices) = parse(&text(&values, &["3440x1440", "balanced", "lsfg3", "20", "both", "8"]));
++        assert_eq!(back, values);
++        assert_eq!(choices, [Some("3440x1440".into()), Some("balanced".into()), Some("lsfg3".into()), Some("20".into()), Some("both".into()), Some("8".into())]);
++        let (odd, choices) = parse("sharpen=900\ngamma = 10\nnonsense\nwarmth=x\nupscaler=dlss\nresolution=5x5\nframe_generation=1\nfps_limit=60\n");
++        assert_eq!((odd[0], odd[6], odd[5]), (100, 70, 0));
++        assert_eq!(choices, [None, None, None, None, None, None]);
++    }
++
++    #[test]
++    fn a_custom_resolution_is_kept_in_size_order() {
++        let c = Choice::new(&CHOICES[RESOLUTION], "2048x1152", "2560x1440");
++        assert_eq!(c.now(), "2048x1152");
++        assert_eq!(c.started(), "2560x1440");
++        assert_eq!(c.options[c.now - 1], "1920x1080");
++        assert_eq!(c.options[c.now + 1], "2560x1440");
++        let c = Choice::new(&CHOICES[UPSCALER], "nonsense", "off");
++        assert_eq!((c.now(), c.started()), ("quality", "off"));
++    }
++
++    #[test]
++    fn defaults_grade_nothing() {
++        loaded();
++        let values = SPECS.each_ref().map(|s| s.default);
++        for (slot, v) in VALUES.iter().zip(values) {
++            slot.store(v, Relaxed);
++        }
++        assert!(grade().neutral());
++        assert_eq!(fsr_sharpness(), None);
++    }
++}
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 92119530..7412bfae 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -728,6 +728,7 @@ impl HostPipeline {
+                 }
+             }
+             for (n, s) in t.static_samplers.iter().enumerate() {
++                crate::sampler::static_left(s.filter_for_host(aniso_point_mip_supported), s.max_anisotropy, s.min_lod, s.max_lod);
+                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                     Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+diff --git a/crates/victory-gpu/src/sampler.rs b/crates/victory-gpu/src/sampler.rs
+index 2132273d..d8b10fd7 100644
+--- a/crates/victory-gpu/src/sampler.rs
++++ b/crates/victory-gpu/src/sampler.rs
+@@ -82,6 +82,71 @@ impl Fields {
+     }
+ }
+ 
++/// `VICTORY_ANISO=<2..16>`: anisotropic filtering forced on the title's
++/// trilinear samplers (as a driver's override does): sharper textures at a
++/// distance and at angles (roads, walls, ground). Unset or `0`: the
++/// title's own filtering. Read once.
++pub(crate) fn forced_aniso() -> Option<u32> {
++    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++    *N.get_or_init(|| {
++        let n = std::env::var("VICTORY_ANISO").ok()?.trim().parse::<u32>().ok().filter(|&n| n >= 2)?.min(16);
++        tracing::info!(n, "texture filtering: {n}x anisotropic forced on trilinear samplers (VICTORY_ANISO)");
++        Some(n)
++    })
++}
++
++/// The filter and anisotropy a sampler gets with `n`x forced: only plain
++/// filtering samplers (no comparison, no minimum/maximum reduction) that
++/// are trilinear or anisotropic already and have mip levels to pick from.
++/// Point and bilinear samplers (data lookups, screen-space passes) and
++/// shadow comparisons keep theirs. `None`: unchanged.
++fn forced_filter(filter: u32, anisotropy: u32, min_lod: f32, max_lod: f32, n: u32) -> Option<(u32, u32)> {
++    const TRILINEAR: u32 = 0x15;
++    const ANISOTROPIC: u32 = 0x55;
++    let plain = filter >> 7 & 3 == 0;
++    let base = filter & 0x7f;
++    let mips = max_lod > min_lod;
++    (plain && mips && (base == TRILINEAR || base == ANISOTROPIC) && anisotropy < n)
++        .then_some((ANISOTROPIC, n))
++}
++
++/// Applies [`forced_aniso`] to a sampler about to be made.
++pub(crate) fn upgrade(desc: &mut D3D12_SAMPLER_DESC) {
++    let Some(n) = forced_aniso() else { return };
++    let current = if desc.Filter.0 as u32 & 0x7f == 0x55 { desc.MaxAnisotropy } else { 1 };
++    if let Some((filter, aniso)) = forced_filter(desc.Filter.0 as u32, current, desc.MinLOD, desc.MaxLOD, n) {
++        desc.Filter = D3D12_FILTER(filter as i32);
++        desc.MaxAnisotropy = aniso;
++        note(&UPGRADED, "texture filtering: heap samplers upgraded so far");
++    }
++}
++
++static UPGRADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static STATIC_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// Counts one, logging at 1, 10, 100, ... (how far the override reaches).
++fn note(counter: &std::sync::atomic::AtomicU64, what: &'static str) {
++    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++    let mut m = n;
++    while m % 10 == 0 {
++        m /= 10;
++    }
++    if m == 1 {
++        tracing::info!(n, "{what}");
++    }
++}
++
++/// A shader's own (static) sampler that the override would have upgraded:
++/// kept as the title has it, as a change would change the pipeline's root
++/// signature and with it every cached pipeline's name (compiled again).
++pub(crate) fn static_left(filter: u32, anisotropy: u32, min_lod: f32, max_lod: f32) {
++    if let Some(n) = forced_aniso()
++        && forced_filter(filter, if filter & 0x7f == 0x55 { anisotropy } else { 1 }, min_lod, max_lod, n).is_some()
++    {
++        note(&STATIC_LEFT, "texture filtering: shader (static) trilinear samplers left as the title has them so far");
++    }
++}
++
+ /// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
+ fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
+     match mode {
+@@ -125,6 +190,23 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn forced_anisotropy_only_upgrades_trilinear_plain_samplers() {
++        // Trilinear with mips: upgraded.
++        assert_eq!(forced_filter(0x15, 1, 0.0, 13.0, 16), Some((0x55, 16)));
++        // Anisotropic 4x already: raised.
++        assert_eq!(forced_filter(0x55, 4, 0.0, f32::MAX, 16), Some((0x55, 16)));
++        // Already at or above: unchanged.
++        assert_eq!(forced_filter(0x55, 16, 0.0, 13.0, 8), None);
++        // Point, bilinear (point mip), comparison, min/max reduction, no mips: unchanged.
++        assert_eq!(forced_filter(0x00, 1, 0.0, 13.0, 16), None);
++        assert_eq!(forced_filter(0x14, 1, 0.0, 13.0, 16), None);
++        assert_eq!(forced_filter(0x80 | 0x15, 1, 0.0, 13.0, 16), None);
++        assert_eq!(forced_filter(0x100 | 0x15, 1, 0.0, 13.0, 16), None);
++        assert_eq!(forced_filter(0x180 | 0x55, 1, 0.0, 13.0, 16), None);
++        assert_eq!(forced_filter(0x15, 1, 0.0, 0.0, 16), None);
++    }
++
+     #[test]
+     fn console_descriptions_decode() {
+         let mut w = [0u32; 27];
+diff --git a/crates/victory-hle/src/modules/fidelityfx.rs b/crates/victory-hle/src/modules/fidelityfx.rs
+index d8046d12..298509f1 100644
+--- a/crates/victory-hle/src/modules/fidelityfx.rs
++++ b/crates/victory-hle/src/modules/fidelityfx.rs
+@@ -710,6 +710,12 @@ fn record_dispatch(
+         unsafe { t.GetDesc() }.Format.0
+     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
+     dispatch.list = list.commands().as_raw();
++    // The in-game menu's FSR sharpness (F10, `victory_gpu::live`): settings 0
++    // and 1 are `enableSharpening` (a bool in a word) and `sharpness`.
++    if let Some(sharpness) = victory_gpu::live::fsr_sharpness() {
++        dispatch.settings[0] = u32::from(sharpness.is_some());
++        dispatch.settings[1] = sharpness.unwrap_or(0.0).clamp(0.0, 1.0).to_bits();
++    }
+     // SAFETY: the PC dispatch on host objects. The context is live and locked.
+     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
+     if code == OK {
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index 0362a723..37e3ec65 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -1002,6 +1002,17 @@ impl State {
+         let stand_in = self
+             .steer
+             .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
++        // The in-game settings menu (F10 / View + Menu) reads every pad and
++        // the keyboard; while it is open the title sees none of them.
++        #[allow(unused_mut)]
++        let mut stand_in = stand_in;
++        let mut pads = pads;
++        let all = pads.iter().flatten().fold(stand_in, |a, b| merged(a, *b));
++        if victory_gpu::live::input(all.buttons, [all.left_x, all.left_y]) {
++            stand_in = PadState::default();
++            pads = pads.map(|p| p.map(|_| PadState::default()));
++            keys.clear();
++        }
+         if one_pad {
+             let pad = pads.into_iter().flatten().fold(stand_in, merged);
+             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
+diff --git a/crates/victory-loader/src/resolution.rs b/crates/victory-loader/src/resolution.rs
+index 1c2e6516..d7cd768d 100644
+--- a/crates/victory-loader/src/resolution.rs
++++ b/crates/victory-loader/src/resolution.rs
+@@ -51,7 +51,7 @@ pub(crate) const MODES: [(u32, u32); 5] = [
+ 
+ /// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
+ /// (said why).
+-pub(crate) fn asked_output() -> Option<(u32, u32)> {
++pub fn asked_output() -> Option<(u32, u32)> {
+     let spec = std::env::var("VICTORY_OUTPUT").unwrap_or_else(|_| "2560x1440".into());
+     if spec.trim() == "native" {
+         return None;
+-- 
+2.56.1
+

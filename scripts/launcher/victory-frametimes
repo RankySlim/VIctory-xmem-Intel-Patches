@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Turn a MangoHud per-frame log (log_interval=0) into a PresentMon-style CSV.
+
+Usage: victory-frametimes MANGOHUD_CSV OUTPUT_CSV [APPLICATION]
+
+Every output row is one real frame from MangoHud's log: MsBetweenPresents is MangoHud's
+`frametime` for that frame (the time since the game's previous frame, as gamescope saw it) and
+TimeInSeconds is MangoHud's `elapsed` clock. Nothing is averaged, filled in or removed.
+Prints a summary (frames, seconds, average/1 % low fps) for checking.
+"""
+import csv
+import statistics
+import sys
+from pathlib import Path
+
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+app = sys.argv[3] if len(sys.argv) > 3 else "victory.exe"
+
+with src.open(newline="") as f:
+    lines = list(csv.reader(f))
+# MangoHud writes two system-info lines, then the column names, then one row per frame.
+header_at = next(i for i, row in enumerate(lines) if row and row[0] == "fps" and "frametime" in row)
+cols = lines[header_at]
+ft, el = cols.index("frametime"), cols.index("elapsed")
+
+frames = []
+for row in lines[header_at + 1:]:
+    if len(row) != len(cols):
+        continue  # a line cut off when the game closed
+    frames.append((int(row[el]) / 1e9, float(row[ft])))
+if not frames:
+    sys.exit(f"{src}: no frames logged")
+
+start = frames[0][0]
+with dst.open("w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["Application", "TimeInSeconds", "MsBetweenPresents"])
+    for t, ms in frames:
+        w.writerow([app, f"{t - start:.6f}", f"{ms:.4f}"])
+
+times = sorted(ms for _, ms in frames)
+low = times[-max(1, len(times) // 100):]  # slowest 1 % of frames
+seconds = frames[-1][0] - start
+print(f"{len(frames)} frames over {seconds:.0f} s: average {1000 / statistics.mean(times):.1f} fps, "
+      f"1 % low {1000 / statistics.mean(low):.1f} fps -> {dst}")

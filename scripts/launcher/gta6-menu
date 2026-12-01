@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""GTA VI start menu: pick the VIctory build and options, then start victory-gta6 with them.
+
+Choices are remembered in Data/launcher-menu.json (inside the GTA VI folder), so the next start
+opens with the same setup. Resolution, upscaler and frame generation come from (and, through the
+launcher, go back to) Data/data/live-settings.txt, which the in-game F10 menu edits as well.
+
+`gta6-menu --quick` is the small Quick Play window: just those three, then the F10 menu build. Nothing here changes victory-gta6 itself: the menu only builds its
+command line (flags) plus VICTORY_* environment overrides, which the launcher already honours.
+"""
+import json
+import re
+import os
+import shlex
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, Gtk, Pango  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+LAUNCHER = os.path.join(HERE, "victory-gta6")
+PREFS = os.path.join(ROOT, "Data", "launcher-menu.json")
+LIVE = os.path.join(ROOT, "Data", "data", "live-settings.txt")
+
+# (key, label, choices as (value, label)) for the drop-downs.
+# One build since the 2026-12-01 tidy (VIctory/runtime); older ones: ~/GTA VI Backups/2026-12-01/builds.
+BUILDS = [
+    ("menu", "Latest (with in-game menu)", "SSE4a fix + F10 / View+Menu menu + faster descriptor lock"),
+    ("xmem", "xmem (GPU shares the game's memory)",
+     "lobomfz/VIctory-xmem + SSE4a fix, FSR frame generation, F10 menu; page moving off; own prefix"),
+]
+# Builds that have the F10 menu, low latency and texture filtering.
+MENU_BUILDS = ("menu", "xmem")
+MODES = [
+    ("play", "Play", "Your own settings below"),
+    ("lab", "Lab test", "Benchmark rule: 4K out from 1440p FSR Quality, no FG; locks picture settings"),
+    ("ab", "Speed test (A/B)", "Flips a speed switch every 15 s; stand still ~10 min, then victory-ab-report"),
+    ("warm", "Warm shaders only", "Translate every shader ahead (long, once per build), then exit"),
+]
+RESOLUTIONS = ["1280x720", "1600x900", "1920x1080", "2560x1440", "3440x1440", "3840x2160"]
+FSR = [("quality", "Quality"), ("balanced", "Balanced"), ("performance", "Performance"), ("0", "Off")]
+FRAMEGEN = [("off", "Off"), ("fsr", "FSR frame generation (~2x)"),
+            ("lsfg2", "Lossless Scaling 2x"), ("lsfg3", "Lossless Scaling 3x"), ("lsfg4", "Lossless Scaling 4x")]
+FPS_LIMITS = [("off", "Off (game's own pacing)"), ("30", "30 FPS (33.3 ms, even pacing)"),
+              ("20", "20 FPS (50 ms, steadiest)")]
+LOW_LATENCY = [("off", "Off"), ("antilag", "AMD Anti-Lag (driver keeps the GPU queue empty)"),
+               ("frontedge", "Front-edge sync (RTSS-style: frame starts just in time)"),
+               ("both", "Anti-Lag + front-edge sync (lowest latency)")]
+TEXTURE_FILTERING = [("game", "Game's own"), ("4", "4x anisotropic"), ("8", "8x anisotropic"),
+                     ("16", "16x anisotropic (sharpest)")]
+FAST_CORES = [("0", "0 - no pinning"), ("1", "1 - frame-critical threads"),
+              ("2", "2 - plus their helpers (default)"), ("3", "3 - plus side workers")]
+
+# The F10 menu's picture settings (crates/victory-gpu/src/live.rs SPECS): key, label, min, max,
+# step, default, subtitle. Kept in live-settings.txt with the rest.
+PICTURE = [
+    ("sharpen", "Sharpen", 0, 100, 5, 0, "Extra sharpening after the upscale (%)"),
+    ("brightness", "Brightness", -50, 50, 2, 0, None),
+    ("contrast", "Contrast", -50, 50, 2, 0, None),
+    ("saturation", "Saturation", -100, 100, 5, 0, None),
+    ("vibrance", "Vibrance", 0, 100, 5, 0, "Boosts dull colours more than strong ones (%)"),
+    ("warmth", "Warmth", -50, 50, 5, 0, "Below 0 cooler (blue), above 0 warmer (orange)"),
+    ("gamma", "Gamma", 70, 130, 2, 100, "100 = 1.00; lower is brighter mid-tones"),
+]
+FSR_SHARPNESS = [(-5, "Game's own"), (0, "Off"), (25, "25 %"), (50, "50 %"), (75, "75 %"), (100, "100 %")]
+
+DEFAULTS = {
+    "build": "xmem", "mode": "play",
+    "output": "2560x1440", "fsr": "quality", "framegen": "off", "fps_limit": "30", "low_latency": "off", "texture_filtering": "16", "rt": False,
+    "fullscreen": False, "gamescope": True, "gamemode": True,
+    "hud": False, "record": False, "record_on": "DP-2", "audit": False,
+    # VIctory environment overrides (launcher / settings.sh defaults).
+    "fast_cores": "2", "lane_core": True, "async_submit": True, "fg_fence_wait": False,
+    "patch_sse4a": True, "kbm_gta": True, "one_pad": True, "fetch_check": True,
+    "pipeline_workers": 8, "texture_budget_mb": 5632, "card_buffers_mb": 4096, "ambient": 0.75,
+    # Picture (F10 menu values; written to live-settings.txt, not to the command line).
+    **{"pic_" + k: d for k, _l, _lo, _hi, _st, d, _s in PICTURE}, "pic_fsr_sharpness": -5,
+}
+LIVE_NUMBERS = {"pic_" + k: (lo, hi) for k, _l, lo, hi, _st, _d, _s in PICTURE}
+LIVE_NUMBERS["pic_fsr_sharpness"] = (-5, 100)
+# key -> (env var, how to write the value); only written when it differs from DEFAULTS.
+ENV = {
+    "fast_cores": ("VICTORY_FAST_CORES", str),
+    "lane_core": ("VICTORY_LANE_CORE", lambda v: "1" if v else "0"),
+    "async_submit": ("VICTORY_ASYNC_SUBMIT", lambda v: "1" if v else "0"),
+    "fg_fence_wait": ("VICTORY_FG_FENCE_WAIT", lambda v: "1" if v else "0"),
+    "patch_sse4a": ("VICTORY_PATCH_SSE4A", lambda v: "1" if v else "0"),
+    "kbm_gta": ("VICTORY_KBM_GTA", lambda v: "1" if v else "0"),
+    "one_pad": ("VICTORY_ONE_PAD", lambda v: "1" if v else "0"),
+    "fetch_check": ("VICTORY_FETCH_CHECK", lambda v: "1" if v else "0"),
+    "pipeline_workers": ("VICTORY_PIPELINE_WORKERS", lambda v: str(int(v))),
+    "texture_budget_mb": ("VICTORY_TEXTURE_BUDGET_MB", lambda v: str(int(v))),
+    "card_buffers_mb": ("VICTORY_CARD_BUFFERS_MB", lambda v: str(int(v))),
+    "ambient": ("VICTORY_AMBIENT", lambda v: f"{v:g}"),
+}
+
+
+def load_live():
+    """Resolution / upscaler / frame generation as last chosen anywhere (start window, F10, launch)."""
+    out = {}
+    try:
+        with open(LIVE) as f:
+            for line in f:
+                key, _, value = line.strip().partition("=")
+                value = value.strip().lower()
+                if key == "resolution" and re.fullmatch(r"\d{3,5}x\d{3,5}", value):
+                    out["output"] = value
+                elif key == "upscaler" and value in ("quality", "balanced", "performance", "off"):
+                    out["fsr"] = "0" if value == "off" else value
+                elif key == "frame_gen" and value in [c[0] for c in FRAMEGEN]:
+                    out["framegen"] = value
+                elif key == "fps_limit" and value in [c[0] for c in FPS_LIMITS]:
+                    out["fps_limit"] = value
+                elif key == "low_latency" and value in [c[0] for c in LOW_LATENCY]:
+                    out["low_latency"] = value
+                elif key == "texture_filtering" and value in [c[0] for c in TEXTURE_FILTERING]:
+                    out["texture_filtering"] = value
+                elif "pic_" + key in LIVE_NUMBERS and re.fullmatch(r"-?\d+", value):
+                    lo, hi = LIVE_NUMBERS["pic_" + key]
+                    out["pic_" + key] = max(lo, min(hi, int(value)))
+    except OSError:
+        pass
+    return out
+
+
+def save_live(p):
+    """Writes resolution / upscaler / frame generation to live-settings.txt (other lines kept)."""
+    lines = [f"resolution={p['output']}\n", f"upscaler={'off' if p['fsr'] == '0' else p['fsr']}\n",
+             f"frame_gen={p['framegen']}\n", f"fps_limit={p['fps_limit']}\n", f"low_latency={p['low_latency']}\n",
+             f"texture_filtering={p['texture_filtering']}\n"]
+    lines += [f"{k[4:]}={int(p[k])}\n" for k in LIVE_NUMBERS]
+    ours = {"resolution", "upscaler", "frame_gen", "frame_generation", "fps_limit", "low_latency", "texture_filtering", *(k[4:] for k in LIVE_NUMBERS)}
+    try:
+        with open(LIVE) as f:
+            lines += [l for l in f if l.partition("=")[0].strip() not in ours and not l.startswith("#")]
+    except OSError:
+        pass
+    try:
+        os.makedirs(os.path.dirname(LIVE), exist_ok=True)
+        with open(LIVE + ".tmp", "w") as f:
+            f.write("# VIctory in-game settings (F10). Edited by the menu and the launcher; read at start.\n")
+            f.writelines(lines)
+        os.replace(LIVE + ".tmp", LIVE)
+    except OSError as e:
+        print(f"could not save {LIVE}: {e}", file=sys.stderr)
+
+
+def load_prefs():
+    prefs = dict(DEFAULTS)
+    try:
+        with open(PREFS) as f:
+            saved = json.load(f)
+        prefs.update({k: v for k, v in saved.items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    if prefs["build"] not in MENU_BUILDS:
+        prefs["build"] = "menu"  # older saved choices: patched/original/kernel
+    prefs.update(load_live())
+    return prefs
+
+
+def save_prefs(prefs):
+    try:
+        os.makedirs(os.path.dirname(PREFS), exist_ok=True)
+        with open(PREFS, "w") as f:
+            json.dump(prefs, f, indent=2)
+    except OSError as e:
+        print(f"could not save menu choices: {e}", file=sys.stderr)
+
+
+def monitors():
+    try:
+        out = subprocess.run(["gpu-screen-recorder", "--list-capture-options"],
+                             capture_output=True, text=True, timeout=5).stdout
+        names = [line.split("|")[0] for line in out.splitlines() if "|" in line]
+        if names:
+            return names
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ["DP-2", "DP-3", "HDMI-A-1"]
+
+
+def build_command(p):
+    """Flags for victory-gta6 and the env overrides, from the choices."""
+    args, env = [], {}
+    lab = p["mode"] == "lab"
+    if p["build"] == "xmem" and p["mode"] in ("play", "warm"):  # no lab or A/B test with it
+        args.append("--xmem")
+
+    if lab:
+        args.append("--lab")
+        if p["rt"]:
+            args.append("--rt")
+    else:
+        if p["mode"] == "ab":
+            args.append("--ab")
+        elif p["mode"] == "warm":
+            args.append("--warm-shaders")
+        # Always given: without them the launcher would use the last saved ones instead.
+        args += ["--output", p["output"], "--fsr", p["fsr"]]
+        fg = p["framegen"]
+        if fg == "fsr":
+            args.append("--fg")
+        elif fg.startswith("lsfg"):
+            args += ["--lsfg", fg[4:]]
+        else:
+            args.append("--no-fg")
+        args += ["--fps-limit", p["fps_limit"]]
+        if p["build"] in MENU_BUILDS:  # the low-latency code is in these builds only
+            args += ["--low-latency", p["low_latency"], "--aniso", p["texture_filtering"]]
+        if p["rt"]:
+            args.append("--rt")
+        if p["fullscreen"]:
+            args.append("--fullscreen")
+        if not p["gamescope"]:
+            args.append("--no-gamescope")
+    if not p["gamemode"]:
+        args.append("--no-gamemode")
+    if p["mode"] != "warm":
+        if p["hud"]:
+            args.append("--hud")
+        if p["record"]:
+            args += ["--record-on", p["record_on"]]
+
+    if not lab:  # --lab forces its own setup and ignores overrides anyway
+        for key, (var, fmt) in ENV.items():
+            if p[key] != DEFAULTS[key]:
+                env[var] = fmt(p[key])
+    return args, env
+
+
+class Menu(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="GTA VI", default_width=620, default_height=820)
+        self.p = load_prefs()
+        self.rows = {}
+
+        page = Adw.PreferencesPage()
+
+        g = self.group(page, "Build and mode")
+        self.combo(g, "build", "VIctory build", BUILDS)
+        self.combo(g, "mode", "Mode", MODES)
+        self.lab_note = Adw.ActionRow(title="Lab test locks resolution, FSR, frame generation and fullscreen",
+                                      subtitle="Output 3840x2160, rendered 2560x1440, borderless fullscreen")
+        self.lab_note.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
+        g.add(self.lab_note)
+
+        g = self.group(page, "Picture")
+        self.combo(g, "output", "Output resolution", [(r, r.replace("x", " × ")) for r in RESOLUTIONS],
+                   allow_custom=True)
+        self.combo(g, "fsr", "FSR 4 upscaling", FSR, subtitle="The CPU sets the frame rate, so Quality is about free")
+        self.combo(g, "framegen", "Frame generation", FRAMEGEN,
+                   subtitle="FSR uses the game's motion vectors; Lossless Scaling is image-only")
+        self.combo(g, "fps_limit", "FPS limit", FPS_LIMITS,
+                   subtitle="Even frame times and pacing (VIctory frame clock); doubled with frame generation")
+        self.combo(g, "low_latency", "Low latency", LOW_LATENCY,
+                   subtitle="Menu build only: AMD Anti-Lag and/or RTSS-style front-edge sync")
+        self.combo(g, "texture_filtering", "Texture filtering", TEXTURE_FILTERING,
+                   subtitle="Menu build only: anisotropic filtering forced on the game's textures")
+        self.switch(g, "rt", "Ray tracing", "About +38 ms a frame")
+        self.switch(g, "fullscreen", "Borderless fullscreen", "Super+F toggles it in game")
+
+        g = self.group(page, "Window and system")
+        self.switch(g, "gamescope", "Use gamescope", "Off runs the game in a plain Wine window")
+        self.switch(g, "gamemode", "Use GameMode")
+
+        g = self.group(page, "Capture")
+        self.switch(g, "hud", "FPS counter (MangoHud)",
+                    "Also logs every frame and takes a screenshot every 45 s")
+        self.switch(g, "record", "Record the screen", "gpu-screen-recorder, saved to Videos/GTA VI Tests")
+        mons = monitors()
+        if self.p["record_on"] not in mons:
+            mons.insert(0, self.p["record_on"])
+        self.combo(g, "record_on", "Monitor to record", [(m, m) for m in mons])
+
+        g = self.group(page, "Advanced VIctory settings",
+                       "Speed and compatibility switches. Leave them alone unless you are testing.")
+        self.combo(g, "fast_cores", "Fast-core pinning (FAST_CORES)", FAST_CORES)
+        self.switch(g, "lane_core", "Submit thread on its own P-core (LANE_CORE)", "Measured −2 ms a frame")
+        self.switch(g, "async_submit", "Async submit (ASYNC_SUBMIT)", "Less stutter: p90 −3.5 ms")
+        self.switch(g, "fg_fence_wait", "FG proxy threads wait instead of spin (FG_FENCE_WAIT)",
+                    "Only matters with FSR frame generation; unmeasured")
+        self.switch(g, "patch_sse4a", "Patch SSE4a instructions (PATCH_SSE4A)",
+                    "Patched builds only; off = emulate each one (slow)")
+        self.switch(g, "kbm_gta", "GTA-style keyboard + mouse (KBM_GTA)", "F2 or ` toggles mouse look")
+        self.switch(g, "one_pad", "Merge all pads + keyboard into one (ONE_PAD)")
+        self.switch(g, "fetch_check", "Re-fetch torn pieces (FETCH_CHECK)", "Fixes oily skin / wrong eyes")
+        self.spin(g, "pipeline_workers", "Pipeline build threads", 1, 24, 1)
+        self.spin(g, "texture_budget_mb", "Texture budget (MB)", 1024, 14336, 256)
+        self.spin(g, "card_buffers_mb", "Card buffers (MB)", 0, 8192, 256, "Title buffers kept in VRAM")
+        self.spin(g, "ambient", "Ambient light (no RT)", 0.0, 2.0, 0.05, digits=2)
+        self.switch(g, "audit", "Audit missed writes (kernel watch build only)")
+
+        # Bottom bar: command preview + buttons.
+        self.preview = Gtk.Label(xalign=0, wrap=True, selectable=True, css_classes=["dim-label", "monospace"])
+        self.preview.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        play = Gtk.Button(label="Play", css_classes=["suggested-action", "pill"])
+        play.connect("clicked", self.on_play)
+        reset = Gtk.Button(label="Defaults", css_classes=["pill"])
+        reset.connect("clicked", self.on_reset)
+        buttons = Gtk.Box(spacing=12, halign=Gtk.Align.END)
+        buttons.append(reset)
+        buttons.append(play)
+        bottom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                         margin_top=8, margin_bottom=12, margin_start=16, margin_end=16)
+        bottom.append(self.preview)
+        bottom.append(buttons)
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        view.set_content(page)
+        view.add_bottom_bar(bottom)
+        self.set_content(view)
+        self.set_default_widget(play)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _c, kv, _k, _s: kv == 0xff1b and (self.close() or True))
+        self.add_controller(keys)
+        self.refresh()
+
+    # --- widgets ---------------------------------------------------------------------------
+    def group(self, page, title, desc=None):
+        g = Adw.PreferencesGroup(title=title, description=desc)
+        page.add(g)
+        return g
+
+    def combo(self, group, key, title, choices, subtitle=None, allow_custom=False):
+        values = [c[0] for c in choices]
+        labels = [c[1] for c in choices]
+        if self.p[key] not in values:  # a saved custom value (e.g. resolution)
+            values.append(self.p[key])
+            labels.append(str(self.p[key]))
+        row = Adw.ComboRow(title=title, model=Gtk.StringList.new(labels))
+        if subtitle:
+            row.set_subtitle(subtitle)
+        row.set_selected(values.index(self.p[key]))
+        descs = {c[0]: c[2] for c in choices if len(c) > 2}
+
+        def changed(r, _pspec):
+            self.p[key] = values[r.get_selected()]
+            if descs:
+                r.set_subtitle(descs.get(self.p[key], ""))
+            self.refresh()
+        row.connect("notify::selected", changed)
+        if descs:
+            row.set_subtitle(descs.get(self.p[key], ""))
+        if allow_custom:
+            entry = Gtk.Entry(placeholder_text="custom, e.g. 3440x1440", valign=Gtk.Align.CENTER, width_chars=14)
+
+            def custom(e):
+                text = e.get_text().strip().lower().replace(" ", "")
+                if not re.fullmatch(r"\d{3,5}x\d{3,5}", text):
+                    e.add_css_class("error")
+                    return
+                e.remove_css_class("error")
+                if text not in values:
+                    values.append(text)
+                    row.get_model().append(text)
+                row.set_selected(values.index(text))
+                e.set_text("")
+            entry.connect("activate", custom)
+            row.add_suffix(entry)
+        group.add(row)
+        self.rows[key] = row
+
+    def switch(self, group, key, title, subtitle=None):
+        row = Adw.SwitchRow(title=title, active=self.p[key])
+        if subtitle:
+            row.set_subtitle(subtitle)
+        row.connect("notify::active", lambda r, _p: (self.p.__setitem__(key, r.get_active()), self.refresh()))
+        group.add(row)
+        self.rows[key] = row
+
+    def spin(self, group, key, title, lo, hi, step, subtitle=None, digits=0):
+        row = Adw.SpinRow.new_with_range(lo, hi, step)
+        row.set_title(title)
+        row.set_digits(digits)
+        row.set_value(self.p[key])
+        if subtitle:
+            row.set_subtitle(subtitle)
+
+        def changed(r, _p):
+            v = r.get_value()
+            self.p[key] = round(v, 2) if digits else int(v)
+            self.refresh()
+        row.connect("notify::value", changed)
+        group.add(row)
+        self.rows[key] = row
+
+    # --- state -----------------------------------------------------------------------------
+    def refresh(self):
+        p = self.p
+        lab = p["mode"] == "lab"
+        warm = p["mode"] == "warm"
+        self.lab_note.set_visible(lab)
+        for k in ("output", "fsr", "framegen", "fps_limit", "low_latency", "texture_filtering", "fullscreen", "gamescope"):
+            self.rows[k].set_sensitive(not lab and not warm)
+        self.rows["rt"].set_sensitive(not warm)
+        for k in ("hud", "record"):
+            self.rows[k].set_sensitive(not warm)
+        self.rows["record_on"].set_sensitive(p["record"] and not warm)
+        self.rows["audit"].set_sensitive(p["build"] == "kernel" and not lab)
+        self.rows["fg_fence_wait"].set_sensitive(p["framegen"] == "fsr" and not lab)
+        self.rows["patch_sse4a"].set_sensitive(p["build"] != "original")
+        self.rows["low_latency"].set_sensitive(p["build"] in MENU_BUILDS and not lab and not warm)
+        self.rows["texture_filtering"].set_sensitive(p["build"] in MENU_BUILDS and not lab and not warm)
+        if p["build"] == "xmem" and p["mode"] in ("lab", "ab"):
+            # Lab and A/B tests are for the standard build: they run it (the preview shows no --xmem).
+            self.rows["build"].set_subtitle("Lab and A/B tests run the standard build")
+        elif "build" in self.rows:
+            self.rows["build"].set_subtitle({b[0]: b[2] for b in BUILDS}.get(p["build"], ""))
+        for k in ENV:
+            if k not in ("fg_fence_wait", "patch_sse4a"):
+                self.rows[k].set_sensitive(not lab)
+
+        args, env = build_command(p)
+        cmd = " ".join(f"{k}={v}" for k, v in env.items())
+        cmd = (cmd + " " if cmd else "") + "victory-gta6 " + " ".join(shlex.quote(a) for a in args)
+        self.preview.set_text(cmd.strip())
+
+    def on_reset(self, _b):
+        save_prefs(dict(DEFAULTS))
+        app = self.get_application()
+        self.destroy()
+        Menu(app).present()
+
+    def on_play(self, _b):
+        save_prefs(self.p)
+        if self.p["mode"] != "lab":
+            save_live(self.p)
+        args, env = build_command(self.p)
+        full_env = dict(os.environ, **env)
+        # Detached: the menu closes, the launcher keeps running and writes its own log in Logs/.
+        subprocess.Popen([LAUNCHER, *args], env=full_env, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.get_application().quit()
+
+
+class Quick(Menu):
+    """Quick Play: the everyday settings on one page, then the patched build with the F10 menu.
+
+    Display, upscaling, frame generation, ray tracing, the F10 picture settings, overlay/capture
+    and controls. Everything else (build, test modes, advanced switches) is under All settings.
+    """
+
+    QUICK_KEYS = ("build", "output", "fsr", "framegen", "fps_limit", "low_latency", "texture_filtering", "fullscreen", "rt", "fg_fence_wait", "hud", "record",
+                  "record_on", "kbm_gta", "one_pad", *LIVE_NUMBERS)
+
+    def __init__(self, app):
+        Adw.ApplicationWindow.__init__(self, application=app, title="GTA VI - Quick Play",
+                                       default_width=600, default_height=860)
+        self.p = load_prefs()
+        self.p.update(mode="play")
+        self.rows = {}
+        page = Adw.PreferencesPage()
+
+        g = self.group(page, "Quick Play",
+                       "Both builds have the in-game menu: F10 (or View + Menu on the pad) has "
+                       "resolution, upscaler, frame generation and the picture settings too.")
+        self.combo(g, "build", "Build", [("menu", "Standard", "VIctory/runtime"),
+                                         ("xmem", "xmem", "GPU shares the game's memory (VIctory/runtime-xmem)")])
+
+        g = self.group(page, "Display")
+        self.combo(g, "output", "Resolution", [(r, r.replace("x", " × ")) for r in RESOLUTIONS], allow_custom=True,
+                   subtitle="The game's output size and the gamescope window")
+        self.switch(g, "fullscreen", "Borderless fullscreen", "Super+F toggles it in game")
+        self.combo(g, "fps_limit", "FPS limit", FPS_LIMITS,
+                   subtitle="Even frame times and pacing (VIctory frame clock); doubled with frame generation")
+        self.combo(g, "low_latency", "Low latency", LOW_LATENCY,
+                   subtitle="Reads your input closer to when the frame is shown")
+
+        g = self.group(page, "Upscaling")
+        self.combo(g, "fsr", "Upscaler", [(v, f"FSR 4 {l}" if v != "0" else "Off (native)") for v, l in FSR])
+        self.combo(g, "texture_filtering", "Texture filtering", TEXTURE_FILTERING,
+                   subtitle="Sharper textures at a distance and at angles; about free here (CPU-bound)")
+        self.combo(g, "pic_fsr_sharpness", "FSR sharpness", FSR_SHARPNESS,
+                   subtitle="Game's own = what the game asks for")
+
+        g = self.group(page, "Frame generation")
+        self.combo(g, "framegen", "Mode", FRAMEGEN)
+        self.switch(g, "fg_fence_wait", "Lighter FSR frame generation threads",
+                    "Helper threads wait instead of spin: frees CPU time (FG_FENCE_WAIT, unmeasured)")
+
+        g = self.group(page, "Lighting")
+        self.switch(g, "rt", "Ray tracing", "Better reflections and shadows; about +38 ms a frame")
+
+        g = self.group(page, "Picture", "The same as the F10 menu's; applied from the first frame.")
+        for key, label, lo, hi, step, _d, sub in PICTURE:
+            self.spin(g, "pic_" + key, label, lo, hi, step, sub)
+        reset = Gtk.Button(label="Reset picture", valign=Gtk.Align.CENTER, css_classes=["flat"])
+        reset.connect("clicked", self.on_reset_picture)
+        g.set_header_suffix(reset)
+
+        g = self.group(page, "Overlay and capture")
+        self.switch(g, "hud", "FPS counter (MangoHud)", "Also logs every frame and saves a screenshot every 45 s")
+        self.switch(g, "record", "Record the screen", "Saved to Videos/GTA VI Tests")
+        mons = monitors()
+        if self.p["record_on"] not in mons:
+            mons.insert(0, self.p["record_on"])
+        self.combo(g, "record_on", "Monitor to record", [(m, m) for m in mons])
+
+        g = self.group(page, "Controls")
+        self.switch(g, "kbm_gta", "GTA-style keyboard and mouse", "F2 or ` toggles mouse look")
+        self.switch(g, "one_pad", "Merge all pads and the keyboard into one")
+
+        self.preview = Gtk.Label(xalign=0, wrap=True, selectable=True, css_classes=["dim-label", "monospace"])
+        self.preview.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        play = Gtk.Button(label="Play", css_classes=["suggested-action", "pill"])
+        play.connect("clicked", self.on_play)
+        more = Gtk.Button(label="All settings", css_classes=["pill"])
+        more.connect("clicked", self.on_more)
+        defaults = Gtk.Button(label="Defaults", css_classes=["pill"])
+        defaults.connect("clicked", self.on_defaults)
+        buttons = Gtk.Box(spacing=12, halign=Gtk.Align.END)
+        for b in (defaults, more, play):
+            buttons.append(b)
+        bottom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                         margin_top=8, margin_bottom=12, margin_start=16, margin_end=16)
+        bottom.append(self.preview)
+        bottom.append(buttons)
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        view.set_content(page)
+        view.add_bottom_bar(bottom)
+        self.set_content(view)
+        self.set_default_widget(play)
+        play.grab_focus()
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _c, kv, _k, _s: kv == 0xff1b and (self.close() or True))
+        self.add_controller(keys)
+        self.refresh()
+
+    def refresh(self):
+        if "record_on" in self.rows:
+            self.rows["record_on"].set_sensitive(self.p["record"])
+        if "fg_fence_wait" in self.rows:
+            self.rows["fg_fence_wait"].set_sensitive(self.p["framegen"] == "fsr")
+        if hasattr(self, "preview"):
+            args, env = self.command()
+            cmd = " ".join(f"{k}={v}" for k, v in env.items())
+            self.preview.set_text(((cmd + " ") if cmd else "") + "victory-gta6 " + " ".join(shlex.quote(a) for a in args))
+
+    def command(self):
+        p = dict(self.p, mode="play")
+        return build_command(p)
+
+    def merged(self):
+        full = load_prefs()  # keep All settings' other choices; take Quick Play's from here
+        full.update({k: self.p[k] for k in self.QUICK_KEYS})
+        return full
+
+    def on_reset_picture(self, _b):
+        for key in LIVE_NUMBERS:
+            self.rows[key].set_value(DEFAULTS[key])
+
+    def on_defaults(self, _b):
+        for key in self.QUICK_KEYS:
+            self.p[key] = DEFAULTS[key]
+        save_prefs(self.merged())
+        save_live(self.p)
+        app = self.get_application()
+        self.destroy()
+        Quick(app).present()
+
+    def on_play(self, _b):
+        save_prefs(self.merged())
+        save_live(self.p)
+        args, env = self.command()
+        subprocess.Popen([LAUNCHER, *args], env=dict(os.environ, **env), start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.get_application().quit()
+
+    def on_more(self, _b):
+        save_prefs(self.merged())
+        save_live(self.p)
+        app = self.get_application()
+        Menu(app).present()
+        self.destroy()
+
+
+def main():
+    quick = "--quick" in sys.argv
+    if "--print" in sys.argv and quick:
+        q = Quick.__new__(Quick)
+        q.p = load_prefs()
+        args, env = q.command()
+        print(" ".join(f"{k}={v}" for k, v in env.items()), LAUNCHER, *args)
+        return 0
+    if "--print" in sys.argv:  # show the command the saved choices give, without a window
+        args, env = build_command(load_prefs())
+        print(" ".join(f"{k}={v}" for k, v in env.items()), LAUNCHER, *args)
+        return 0
+    app = Adw.Application(application_id="local.victory.gta6menu", flags=Gio.ApplicationFlags.NON_UNIQUE)
+    app.connect("activate", lambda a: (Quick if quick else Menu)(a).present())
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
